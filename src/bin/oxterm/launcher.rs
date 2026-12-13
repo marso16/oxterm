@@ -5,11 +5,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use eframe::egui::{self, Key, RichText};
-use oxterm::config::{ConfigStore, SavedSession, Settings};
+use oxterm::config::{ConfigStore, Protocol, SavedSession, Settings};
 use oxterm::forward::{self, Forward, Kind};
+use oxterm::serial::{Flow, Parity, SerialConfig, StopBits};
 
+use crate::hosts::HostsDialog;
 use crate::import::{ImportDialog, ImportOutcome};
 use crate::session::ConnectParams;
+use crate::snippets;
+use crate::terminal::palette;
 use crate::theme;
 use crate::update::{self, Updater};
 
@@ -23,6 +27,8 @@ const SCROLL_GUTTER: f32 = 18.0;
 /// Form fields, kept as text so half-typed values (like a port) are allowed.
 #[derive(Default, Clone)]
 struct Form {
+    protocol: Protocol,
+    /// The host, or for serial sessions the serial line.
     host: String,
     port: String,
     user: String,
@@ -30,6 +36,10 @@ struct Form {
     name: String,
     folder: String,
     forwards: Vec<ForwardRow>,
+    /// Serial speed as typed; the other serial settings are in `serial`.
+    speed: String,
+    serial: SerialConfig,
+    on_login: String,
 }
 
 /// One port forward in the form, as typed.
@@ -59,9 +69,15 @@ impl ForwardRow {
 
 impl Form {
     fn from_session(s: &SavedSession) -> Self {
+        let serial = s.serial.unwrap_or_default();
         Self {
+            protocol: s.protocol,
             host: s.host.clone(),
-            port: s.port.to_string(),
+            port: if s.protocol == Protocol::Serial {
+                String::new()
+            } else {
+                s.port.to_string()
+            },
             user: s.user.clone(),
             identity: s
                 .identity
@@ -71,13 +87,22 @@ impl Form {
             name: s.name.clone(),
             folder: s.folder.clone(),
             forwards: s.forwards.iter().map(ForwardRow::from_forward).collect(),
+            speed: serial.speed.to_string(),
+            serial,
+            on_login: s.on_login.clone(),
         }
     }
 
     fn from_params(p: &ConnectParams) -> Self {
+        let serial = p.serial.unwrap_or_default();
         Self {
+            protocol: p.protocol,
             host: p.host.clone(),
-            port: p.port.to_string(),
+            port: if p.protocol == Protocol::Serial {
+                String::new()
+            } else {
+                p.port.to_string()
+            },
             user: p.user.clone(),
             identity: p
                 .identity
@@ -87,12 +112,24 @@ impl Form {
             name: p.name.clone().unwrap_or_default(),
             folder: String::new(),
             forwards: p.forwards.iter().map(ForwardRow::from_forward).collect(),
+            speed: serial.speed.to_string(),
+            serial,
+            on_login: p.on_login.clone(),
         }
+    }
+
+    /// Switch the connection type. A port left at the old type's default
+    /// follows the new one (22 for SSH, 23 for Telnet).
+    fn set_protocol(&mut self, protocol: Protocol) {
+        if self.port.trim() == self.protocol.default_port().to_string() {
+            self.port.clear();
+        }
+        self.protocol = protocol;
     }
 
     fn port(&self) -> Result<u16, String> {
         match self.port.trim() {
-            "" => Ok(22),
+            "" => Ok(self.protocol.default_port()),
             p => match p.parse::<u16>() {
                 Ok(0) | Err(_) => Err(format!("'{p}' is not a valid port.")),
                 Ok(n) => Ok(n),
@@ -100,9 +137,28 @@ impl Form {
         }
     }
 
+    fn serial_config(&self) -> Result<SerialConfig, String> {
+        let speed = match self.speed.trim() {
+            "" => SerialConfig::default().speed,
+            s => match s.parse::<u32>() {
+                Ok(n) if n > 0 => n,
+                _ => return Err(format!("'{s}' is not a valid serial speed.")),
+            },
+        };
+        let config = SerialConfig {
+            speed,
+            ..self.serial
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
     /// The port forwards. Rows left empty are ignored, so clicking "Add"
     /// by mistake doesn't block saving.
     fn forwards(&self) -> Result<Vec<Forward>, String> {
+        if self.protocol != Protocol::Ssh {
+            return Ok(Vec::new());
+        }
         let mut forwards = Vec::new();
         for (i, row) in self.forwards.iter().enumerate() {
             if row.is_blank() {
@@ -121,9 +177,27 @@ impl Form {
     }
 
     fn identity(&self) -> Option<PathBuf> {
+        if self.protocol != Protocol::Ssh {
+            return None;
+        }
         // Windows' "Copy as path" wraps paths in quotes.
         let id = self.identity.trim().trim_matches('"');
         (!id.is_empty()).then(|| PathBuf::from(id))
+    }
+
+    /// The user name; only SSH asks for one up front.
+    fn user(&self) -> String {
+        match self.protocol {
+            Protocol::Ssh => self.user.trim().to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn missing_host(&self) -> String {
+        match self.protocol {
+            Protocol::Serial => "Enter the serial line, e.g. COM3.".into(),
+            _ => "Enter a host name.".into(),
+        }
     }
 
     /// What's needed to connect. The name is optional: quick connections
@@ -131,28 +205,68 @@ impl Form {
     fn params(&self) -> Result<ConnectParams, String> {
         let host = self.host.trim();
         if host.is_empty() {
-            return Err("Enter a host name.".into());
+            return Err(self.missing_host());
         }
-        // An empty user is asked for when connecting ("login as:").
-        let user = self.user.trim();
+        let serial = self.protocol == Protocol::Serial;
         let name = self.name.trim();
         Ok(ConnectParams {
+            protocol: self.protocol,
             host: host.to_string(),
-            port: self.port()?,
-            user: user.to_string(),
+            port: if serial { 22 } else { self.port()? },
+            // An empty user is asked for when connecting ("login as:").
+            user: self.user(),
             identity: self.identity(),
             forwards: self.forwards()?,
+            serial: if serial {
+                Some(self.serial_config()?)
+            } else {
+                None
+            },
+            on_login: self.on_login.trim_end().to_string(),
             name: (!name.is_empty()).then(|| name.to_string()),
         })
     }
 
     /// The same connection as a command line, for the preview above the
     /// form. PuTTY keys only work with Oxterm's own console client, which
-    /// takes the same options as OpenSSH's `ssh`.
+    /// takes the same options as OpenSSH's `ssh`. Serial lines are shown as
+    /// a `plink` command, PuTTY's command-line tool.
     fn command(&self) -> Option<String> {
         let host = self.host.trim();
         if host.is_empty() {
             return None;
+        }
+        match self.protocol {
+            Protocol::Telnet => {
+                return Some(match self.port() {
+                    Ok(port) if port != 23 => format!("telnet {} {port}", quote(host)),
+                    _ => format!("telnet {}", quote(host)),
+                });
+            }
+            Protocol::Serial => {
+                let c = self.serial_config().unwrap_or(self.serial);
+                let parity = match c.parity {
+                    Parity::None => 'n',
+                    Parity::Odd => 'o',
+                    Parity::Even => 'e',
+                    Parity::Mark => 'm',
+                    Parity::Space => 's',
+                };
+                let flow = match c.flow {
+                    Flow::None => 'N',
+                    Flow::XonXoff => 'X',
+                    Flow::RtsCts => 'R',
+                    Flow::DsrDtr => 'D',
+                };
+                return Some(format!(
+                    "plink -serial {} -sercfg {},{},{parity},{},{flow}",
+                    quote(host),
+                    c.speed,
+                    c.data_bits,
+                    c.stop_bits.label()
+                ));
+            }
+            Protocol::Ssh => {}
         }
         let identity = self.identity();
         let ppk = identity
@@ -186,14 +300,22 @@ impl Form {
     }
 
     fn session(&self) -> Result<SavedSession, String> {
+        let serial = self.protocol == Protocol::Serial;
         let s = SavedSession {
             name: self.name.trim().to_string(),
             folder: self.folder.trim().trim_matches('/').to_string(),
+            protocol: self.protocol,
             host: self.host.trim().to_string(),
-            port: self.port()?,
-            user: self.user.trim().to_string(),
+            port: if serial { 22 } else { self.port()? },
+            user: self.user(),
             identity: self.identity(),
             forwards: self.forwards()?,
+            serial: if serial {
+                Some(self.serial_config()?)
+            } else {
+                None
+            },
+            on_login: self.on_login.trim_end().to_string(),
         };
         s.validate()?;
         Ok(s)
@@ -210,6 +332,8 @@ pub struct Launcher {
     confirm_delete: bool,
     focus_host: bool,
     import: Option<ImportDialog>,
+    hosts: Option<HostsDialog>,
+    snippet_editor: Option<snippets::Editor>,
 }
 
 impl Launcher {
@@ -222,6 +346,8 @@ impl Launcher {
             confirm_delete: false,
             focus_host: true,
             import: None,
+            hosts: None,
+            snippet_editor: None,
         }
     }
 
@@ -321,7 +447,15 @@ impl Launcher {
                                 connect = Some(p);
                             }
                             ui.add_space(18.0);
-                            settings_changed = settings_ui(ui, store, settings, updater);
+                            let outcome = settings_ui(ui, store, settings, updater);
+                            settings_changed = outcome.changed;
+                            if outcome.open_hosts {
+                                self.hosts = Some(HostsDialog::new());
+                            }
+                            ui.add_space(12.0);
+                            if let Some(editor) = snippets_card(ui, store) {
+                                self.snippet_editor = Some(editor);
+                            }
                         });
                     });
                 });
@@ -336,6 +470,16 @@ impl Launcher {
                     self.message = Some((false, msg));
                 }
             }
+        }
+        if let Some(dialog) = self.hosts.as_mut()
+            && dialog.show(ui.ctx())
+        {
+            self.hosts = None;
+        }
+        if let Some(editor) = self.snippet_editor.as_mut()
+            && editor.show(ui.ctx(), store)
+        {
+            self.snippet_editor = None;
         }
 
         (connect, settings_changed)
@@ -480,60 +624,103 @@ impl Launcher {
         let field_width = (ui.available_width() - 150.0).clamp(160.0, 380.0);
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // Connection type: SSH, Telnet or Serial.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for protocol in Protocol::ALL {
+                    let on = self.form.protocol == protocol;
+                    let text = RichText::new(protocol.label()).color(if on {
+                        theme::TEXT_STRONG
+                    } else {
+                        theme::TEXT_DIM
+                    });
+                    if ui
+                        .add(egui::Button::selectable(on, text).min_size(egui::vec2(70.0, 26.0)))
+                        .clicked()
+                        && !on
+                    {
+                        self.form.set_protocol(protocol);
+                        self.focus_host = true;
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            let protocol = self.form.protocol;
             egui::Grid::new("form")
                 .num_columns(2)
                 .spacing([14.0, 10.0])
                 .min_col_width(FORM_LABEL_WIDTH)
                 .show(ui, |ui| {
-                    form_label(ui, "Host");
-                    ui.horizontal(|ui| {
-                        let host = text_field(
-                            ui,
-                            &mut self.form.host,
-                            "example.com or 192.0.2.10",
-                            (field_width - 110.0).max(120.0),
-                        );
-                        if self.focus_host {
-                            host.request_focus();
-                            self.focus_host = false;
-                        }
-                        ui.label(RichText::new("Port").color(theme::TEXT_DIM));
-                        text_field(ui, &mut self.form.port, "22", 56.0);
-                    });
-                    ui.end_row();
+                    if protocol == Protocol::Serial {
+                        self.serial_rows(ui, field_width);
+                    } else {
+                        form_label(ui, "Host");
+                        ui.horizontal(|ui| {
+                            let host = text_field(
+                                ui,
+                                &mut self.form.host,
+                                "example.com or 192.0.2.10",
+                                (field_width - 110.0).max(120.0),
+                            );
+                            if self.focus_host {
+                                host.request_focus();
+                                self.focus_host = false;
+                            }
+                            ui.label(RichText::new("Port").color(theme::TEXT_DIM));
+                            let default_port = protocol.default_port().to_string();
+                            text_field(ui, &mut self.form.port, &default_port, 56.0);
+                        });
+                        ui.end_row();
+                    }
 
-                    form_label(ui, "User");
-                    text_field(
-                        ui,
-                        &mut self.form.user,
-                        "optional; asked when connecting",
-                        field_width,
-                    );
-                    ui.end_row();
-
-                    form_label(ui, "Private key");
-                    ui.horizontal(|ui| {
+                    if protocol == Protocol::Ssh {
+                        form_label(ui, "User");
                         text_field(
                             ui,
-                            &mut self.form.identity,
-                            "optional; default: ~/.ssh/id_*",
-                            (field_width - 86.0).max(120.0),
+                            &mut self.form.user,
+                            "optional; asked when connecting",
+                            field_width,
                         );
-                        if ui.add(theme::secondary_button("Browse…")).clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .set_title("Choose a private key")
-                                .add_filter("Private keys", &["ppk", "pem", "key"])
-                                .add_filter("All files", &["*"])
-                                .pick_file()
-                        {
-                            self.form.identity = path.display().to_string();
-                        }
-                    });
+                        ui.end_row();
+
+                        form_label(ui, "Private key");
+                        ui.horizontal(|ui| {
+                            text_field(
+                                ui,
+                                &mut self.form.identity,
+                                "optional; default: ~/.ssh/id_*",
+                                (field_width - 86.0).max(120.0),
+                            );
+                            if ui.add(theme::secondary_button("Browse…")).clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Choose a private key")
+                                    .add_filter("Private keys", &["ppk", "pem", "key"])
+                                    .add_filter("All files", &["*"])
+                                    .pick_file()
+                            {
+                                self.form.identity = path.display().to_string();
+                            }
+                        });
+                        ui.end_row();
+                    }
+
+                    form_label(ui, "After login");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.form.on_login)
+                            .hint_text("optional; commands typed once connected, one per line")
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(2)
+                            .margin(egui::Margin::symmetric(9, 6))
+                            .desired_width(field_width),
+                    )
+                    .on_hover_text("Typed into the session as soon as it opens, e.g. cd /var/www. Don't put passwords here: the settings file isn't encrypted.");
                     ui.end_row();
                 });
 
-            ui.add_space(14.0);
-            self.forwards_ui(ui);
+            if protocol == Protocol::Ssh {
+                ui.add_space(14.0);
+                self.forwards_ui(ui);
+            }
 
             ui.add_space(14.0);
             theme::caption(ui, "Save as");
@@ -660,6 +847,86 @@ impl Launcher {
             }
         }
         None
+    }
+
+    /// The serial line and its settings, as rows of the form's grid.
+    fn serial_rows(&mut self, ui: &mut egui::Ui, field_width: f32) {
+        form_label(ui, "Serial line");
+        let line = text_field(
+            ui,
+            &mut self.form.host,
+            if cfg!(windows) { "e.g. COM3" } else { "e.g. /dev/ttyUSB0" },
+            field_width.min(200.0),
+        )
+        .on_hover_text("On Windows, Device Manager lists the COM ports under \"Ports (COM & LPT)\".");
+        if self.focus_host {
+            line.request_focus();
+            self.focus_host = false;
+        }
+        ui.end_row();
+
+        form_label(ui, "Speed");
+        ui.horizontal(|ui| {
+            text_field(ui, &mut self.form.speed, "9600", 90.0)
+                .on_hover_text("Baud rate; must match the device");
+            egui::ComboBox::from_id_salt("serial-speeds")
+                .selected_text("Common")
+                .width(80.0)
+                .show_ui(ui, |ui| {
+                    for speed in SerialConfig::SPEEDS {
+                        if ui.selectable_label(false, speed.to_string()).clicked() {
+                            self.form.speed = speed.to_string();
+                        }
+                    }
+                });
+        });
+        ui.end_row();
+
+        form_label(ui, "Settings");
+        ui.horizontal(|ui| {
+            let serial = &mut self.form.serial;
+            egui::ComboBox::from_id_salt("serial-data-bits")
+                .selected_text(format!("{} data", serial.data_bits))
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    for bits in [5u8, 6, 7, 8] {
+                        ui.selectable_value(&mut serial.data_bits, bits, bits.to_string());
+                    }
+                })
+                .response
+                .on_hover_text("Data bits");
+            egui::ComboBox::from_id_salt("serial-parity")
+                .selected_text(serial.parity.label())
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    for parity in Parity::ALL {
+                        ui.selectable_value(&mut serial.parity, parity, parity.label());
+                    }
+                })
+                .response
+                .on_hover_text("Parity");
+            egui::ComboBox::from_id_salt("serial-stop-bits")
+                .selected_text(format!("{} stop", serial.stop_bits.label()))
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    for stop in StopBits::ALL {
+                        ui.selectable_value(&mut serial.stop_bits, stop, stop.label());
+                    }
+                })
+                .response
+                .on_hover_text("Stop bits");
+            egui::ComboBox::from_id_salt("serial-flow")
+                .selected_text(serial.flow.label())
+                .width(84.0)
+                .show_ui(ui, |ui| {
+                    for flow in Flow::ALL {
+                        ui.selectable_value(&mut serial.flow, flow, flow.label());
+                    }
+                })
+                .response
+                .on_hover_text("Flow control");
+        });
+        ui.end_row();
     }
 
     /// The "Port forwarding" part of the form: one row per forward.
@@ -844,12 +1111,14 @@ fn session_row(ui: &mut egui::Ui, s: &SavedSession, selected: bool) -> egui::Res
         egui::FontId::proportional(13.5),
         name_color,
     );
-    let mut address = if s.user.is_empty() {
-        s.host.clone()
-    } else {
-        format!("{}@{}", s.user, s.host)
+    let mut address = match s.protocol {
+        Protocol::Serial => format!("{} · {}", s.host, s.serial.unwrap_or_default()),
+        Protocol::Telnet if s.port != 23 => format!("telnet {}:{}", s.host, s.port),
+        Protocol::Telnet => format!("telnet {}", s.host),
+        Protocol::Ssh if s.user.is_empty() => s.host.clone(),
+        Protocol::Ssh => format!("{}@{}", s.user, s.host),
     };
-    if s.port != 22 {
+    if s.protocol == Protocol::Ssh && s.port != 22 {
         address.push_str(&format!(":{}", s.port));
     }
     match s.forwards.len() {
@@ -919,13 +1188,20 @@ fn command_preview(ui: &mut egui::Ui, form: &Form) -> bool {
 }
 
 /// The settings section. Returns `true` if a value changed.
+/// What the user did in the settings.
+struct SettingsOutcome {
+    changed: bool,
+    open_hosts: bool,
+}
+
 fn settings_ui(
     ui: &mut egui::Ui,
     store: &ConfigStore,
     settings: &mut Settings,
     updater: &mut Updater,
-) -> bool {
+) -> SettingsOutcome {
     let mut changed = false;
+    let mut open_hosts = false;
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::CollapsingHeader::new(RichText::new("Settings").strong().color(theme::TEXT))
@@ -974,6 +1250,24 @@ fn settings_ui(
                             .changed();
                         ui.end_row();
 
+                        form_label(ui, "Colours");
+                        changed |= scheme_picker(ui, &mut settings.color_scheme);
+                        ui.end_row();
+
+                        form_label(ui, "Font");
+                        changed |= font_picker(ui, &mut settings.font);
+                        ui.end_row();
+
+                        form_label(ui, "Known hosts");
+                        if ui
+                            .add(theme::secondary_button("Manage…"))
+                            .on_hover_text("See and remove the server keys Oxterm trusts")
+                            .clicked()
+                        {
+                            open_hosts = true;
+                        }
+                        ui.end_row();
+
                         if update::supported() {
                             form_label(ui, "Updates");
                             changed |= updater.settings_row(ui, &mut settings.check_updates);
@@ -998,17 +1292,109 @@ fn settings_ui(
                 );
             });
     });
+    SettingsOutcome {
+        changed,
+        open_hosts,
+    }
+}
+
+/// The colour scheme list, each with a strip of its colours.
+fn scheme_picker(ui: &mut egui::Ui, current: &mut String) -> bool {
+    let mut changed = false;
+    let selected = palette::named(current);
+    egui::ComboBox::from_id_salt("color-scheme")
+        .selected_text(selected.name)
+        .width(180.0)
+        .show_ui(ui, |ui| {
+            for scheme in palette::SCHEMES.iter() {
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(64.0, 14.0), egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, 3.0, palette::color32(scheme.background));
+                    for (i, c) in scheme.ansi[1..7].iter().enumerate() {
+                        let swatch = egui::Rect::from_min_size(
+                            rect.min + egui::vec2(4.0 + i as f32 * 10.0, 3.0),
+                            egui::vec2(8.0, 8.0),
+                        );
+                        painter.rect_filled(swatch, 2.0, palette::color32(*c));
+                    }
+                    if ui
+                        .selectable_label(std::ptr::eq(scheme, selected), scheme.name)
+                        .clicked()
+                    {
+                        *current = scheme.name.to_string();
+                        changed = true;
+                    }
+                });
+            }
+        });
     changed
+}
+
+/// The terminal font list: "Automatic" and the monospace fonts installed.
+fn font_picker(ui: &mut egui::Ui, current: &mut String) -> bool {
+    let mut changed = false;
+    let fonts = theme::available_fonts();
+    let shown = if current.is_empty() {
+        "Automatic".to_string()
+    } else {
+        current.clone()
+    };
+    egui::ComboBox::from_id_salt("terminal-font")
+        .selected_text(shown)
+        .width(180.0)
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(current.is_empty(), "Automatic").clicked() {
+                current.clear();
+                changed = true;
+            }
+            for &font in fonts {
+                if ui
+                    .selectable_label(current.eq_ignore_ascii_case(font), font)
+                    .clicked()
+                {
+                    *current = font.to_string();
+                    changed = true;
+                }
+            }
+        })
+        .response
+        .on_hover_text("Monospace fonts installed on this PC. Automatic picks Cascadia Mono or Consolas.");
+    changed
+}
+
+/// The snippets card below the settings. Returns an editor to open.
+fn snippets_card(ui: &mut egui::Ui, store: &mut ConfigStore) -> Option<snippets::Editor> {
+    let mut open = None;
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::CollapsingHeader::new(RichText::new("Snippets").strong().color(theme::TEXT))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                open = snippets::manager_ui(ui, store);
+            });
+    });
+    open
 }
 
 impl From<&SavedSession> for ConnectParams {
     fn from(s: &SavedSession) -> Self {
+        let serial = s.protocol == Protocol::Serial;
         Self {
+            protocol: s.protocol,
             host: s.host.clone(),
             port: s.port,
             user: s.user.clone(),
             identity: s.identity.clone(),
             forwards: s.forwards.clone(),
+            serial: if serial {
+                Some(s.serial.unwrap_or_default())
+            } else {
+                None
+            },
+            on_login: s.on_login.clone(),
             name: Some(s.name.clone()),
         }
     }
@@ -1049,6 +1435,55 @@ mod tests {
         assert_eq!(
             form("h", "", "", "/keys/lab.PPK").command().unwrap(),
             "oxterm-cli -i /keys/lab.PPK h"
+        );
+    }
+
+    #[test]
+    fn telnet_in_the_form() {
+        let mut f = form("switch.lan", "", "ann", "/keys/id");
+        f.set_protocol(Protocol::Telnet);
+        assert_eq!(f.command().unwrap(), "telnet switch.lan");
+        f.port = "2323".into();
+        assert_eq!(f.command().unwrap(), "telnet switch.lan 2323");
+
+        let p = f.params().unwrap();
+        assert_eq!(p.protocol, Protocol::Telnet);
+        assert_eq!(p.port, 2323);
+        // Telnet logs in on the server's own prompt: no user or key.
+        assert_eq!(p.user, "");
+        assert_eq!(p.identity, None);
+        assert!(p.serial.is_none());
+
+        // A port left at SSH's default follows the protocol.
+        let mut f = form("h", "22", "", "");
+        f.set_protocol(Protocol::Telnet);
+        assert_eq!(f.params().unwrap().port, 23);
+    }
+
+    #[test]
+    fn serial_in_the_form() {
+        let mut f = form("", "", "", "");
+        f.set_protocol(Protocol::Serial);
+        assert_eq!(f.params().unwrap_err(), "Enter the serial line, e.g. COM3.");
+
+        f.host = "COM4".into();
+        f.speed = "115200".into();
+        f.serial.parity = Parity::Even;
+        f.serial.stop_bits = StopBits::Two;
+        f.serial.flow = Flow::None;
+        assert_eq!(
+            f.command().unwrap(),
+            "plink -serial COM4 -sercfg 115200,8,e,2,N"
+        );
+        let p = f.params().unwrap();
+        assert_eq!(p.protocol, Protocol::Serial);
+        assert_eq!(p.host, "COM4");
+        assert_eq!(p.serial.unwrap().to_string(), "115200 8E2");
+
+        f.speed = "fast".into();
+        assert_eq!(
+            f.params().unwrap_err(),
+            "'fast' is not a valid serial speed."
         );
     }
 

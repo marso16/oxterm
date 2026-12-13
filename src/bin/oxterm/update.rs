@@ -414,7 +414,18 @@ fn latest_release() -> Result<Option<Release>, String> {
     let mut curl = tool("curl.exe");
     curl.args(["-fsSL", "--max-time", "30", "-o", "NUL", "-w", "%{url_effective}"])
         .arg(&url);
-    let final_url = run(curl).map_err(|e| format!("could not reach GitHub ({e})"))?;
+    let final_url = run(curl).map_err(|e| {
+        // GitHub answers 404 when the repository is private (the updater
+        // isn't signed in) or has no published release.
+        if e.contains("error: 404") {
+            format!(
+                "GitHub has no public release at {REPOSITORY}/releases \
+                 (the repository may be private)"
+            )
+        } else {
+            format!("could not reach GitHub ({e})")
+        }
+    })?;
     Ok(release_from_url(&final_url).filter(|r| is_newer(&r.version, CURRENT)))
 }
 

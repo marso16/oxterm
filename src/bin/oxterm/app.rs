@@ -11,13 +11,16 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Key, RichText, ViewportCommand};
 use oxterm::config::{ConfigStore, Settings};
 
+use crate::files::FilesPanel;
 use crate::launcher::Launcher;
 use crate::session::{
     CloseReason, ConnectParams, FromServer, PromptKind, PromptRequest, Session, ToServer,
 };
 use crate::terminal::{Action, TerminalView};
+use crate::snippets::{Picked, Picker};
 use crate::theme;
 use crate::update::{self, Updater};
+use oxterm::config::Protocol;
 
 const APP_NAME: &str = "Oxterm";
 /// Settings are saved this long after the last change (zoom, resize, ...),
@@ -45,6 +48,10 @@ pub struct OxtermApp {
     closing: bool,
     /// Looks for new releases; shown in the session manager.
     updater: Updater,
+    /// The snippet list, while open over the current terminal.
+    picker: Option<Picker>,
+    /// The terminal font currently installed, to notice changes.
+    applied_font: String,
 }
 
 struct Tab {
@@ -78,11 +85,14 @@ enum Shortcut {
     Close,
     Next,
     Previous,
+    Files,
+    Snippets,
 }
 
 impl Shortcut {
-    /// Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab and Ctrl+Shift+Tab. Ctrl+T and
-    /// Ctrl+W without Shift still go to the shell (Ctrl+W deletes a word).
+    /// Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab and Ctrl+Shift+Tab; Ctrl+Shift+E
+    /// for the file browser and Ctrl+Shift+P for snippets. Without Shift
+    /// these keys still go to the shell (Ctrl+W deletes a word).
     fn from_event(event: &egui::Event) -> Option<Self> {
         let egui::Event::Key {
             key,
@@ -99,6 +109,8 @@ impl Shortcut {
         match key {
             Key::T if m.shift => Some(Self::New),
             Key::W if m.shift => Some(Self::Close),
+            Key::E if m.shift => Some(Self::Files),
+            Key::P if m.shift => Some(Self::Snippets),
             Key::Tab if m.shift => Some(Self::Previous),
             Key::Tab => Some(Self::Next),
             _ => None,
@@ -113,6 +125,10 @@ enum TabAction {
     Close(usize),
     Duplicate(usize),
     Reconnect(usize),
+    /// Show or hide the current terminal's file browser.
+    Files,
+    /// Open the snippet list over the current terminal.
+    Snippets,
 }
 
 enum Confirm {
@@ -133,8 +149,9 @@ impl OxtermApp {
     ) -> Self {
         // Ctrl+= / Ctrl+- zoom the terminal font, not the whole interface.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        crate::theme::apply(&cc.egui_ctx);
         let settings = store.config().settings.clone();
+        crate::theme::apply(&cc.egui_ctx, &settings.font);
+        let applied_font = settings.font.clone();
         let first = match start {
             Ok(Some(params)) => TabContent::Terminal(Box::new(TerminalScreen::start(
                 params,
@@ -162,6 +179,8 @@ impl OxtermApp {
             confirm: None,
             closing: false,
             updater,
+            picker: None,
+            applied_font,
         }
     }
 
@@ -296,6 +315,16 @@ impl OxtermApp {
                     self.select(i);
                 }
             }
+            TabAction::Files => {
+                if let Some(term) = self.tabs[self.active].terminal() {
+                    term.toggle_files();
+                }
+            }
+            TabAction::Snippets => {
+                if self.tabs[self.active].terminal().is_some() {
+                    self.picker = Some(Picker::default());
+                }
+            }
         }
     }
 
@@ -317,6 +346,8 @@ impl OxtermApp {
                 }
                 Shortcut::Next => self.cycle(true),
                 Shortcut::Previous => self.cycle(false),
+                Shortcut::Files => self.apply(TabAction::Files, ctx),
+                Shortcut::Snippets => self.apply(TabAction::Snippets, ctx),
             }
         }
     }
@@ -335,27 +366,71 @@ impl OxtermApp {
                 top: 6,
                 bottom: 0,
             });
+        // Tools for the current terminal, at the right end of the strip:
+        // (has a file browser, the file browser is open).
+        let tools = match &self.tabs[self.active].content {
+            TabContent::Terminal(term) => Some((
+                term.session.params.protocol == Protocol::Ssh,
+                term.files.is_some(),
+            )),
+            TabContent::Launcher(_) => None,
+        };
         egui::Panel::top("tabs")
             .frame(strip)
             .show_separator_line(false)
             .show(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for (i, tab) in self.tabs.iter().enumerate() {
-                                if let Some(a) = tab_widget(ui, tab, i, i == self.active, closable)
-                                {
-                                    action = Some(a);
+                ui.horizontal(|ui| {
+                    let tools_width = if tools.is_some() { 150.0 } else { 0.0 };
+                    let tabs_width = (ui.available_width() - tools_width).max(120.0);
+                    ui.allocate_ui(egui::vec2(tabs_width, TAB_HEIGHT), |ui| {
+                        egui::ScrollArea::horizontal()
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (i, tab) in self.tabs.iter().enumerate() {
+                                        if let Some(a) =
+                                            tab_widget(ui, tab, i, i == self.active, closable)
+                                        {
+                                            action = Some(a);
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                    if new_tab_button(ui) {
+                                        action = Some(TabAction::New);
+                                    }
+                                });
+                            });
+                    });
+                    if let Some((has_files, files_open)) = tools {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(9.0, 3.0);
+                            let snippets = ui
+                                .add(theme::ghost_button(RichText::new("Snippets").size(12.5)))
+                                .on_hover_text("Send a saved command (Ctrl+Shift+P)");
+                            snippets.surrender_focus();
+                            if snippets.clicked() {
+                                action = Some(TabAction::Snippets);
+                            }
+                            if has_files {
+                                let files = ui
+                                    .add(egui::Button::selectable(
+                                        files_open,
+                                        RichText::new("Files").size(12.5),
+                                    ))
+                                    .on_hover_text(
+                                        "Browse, upload and download files on the server (Ctrl+Shift+E)",
+                                    );
+                                files.surrender_focus();
+                                if files.clicked() {
+                                    action = Some(TabAction::Files);
                                 }
                             }
-                            ui.add_space(4.0);
-                            if new_tab_button(ui) {
-                                action = Some(TabAction::New);
-                            }
                         });
-                    });
+                    }
+                });
             });
         action
     }
@@ -428,6 +503,28 @@ impl OxtermApp {
             (Some(true), Some(Confirm::InstallUpdate(msi))) => self.install_update(ctx, msi),
             (Some(false), _) | (Some(true), None) => {}
             (None, confirm) => self.confirm = confirm,
+        }
+    }
+
+    /// The snippet list over the current terminal; the chosen snippet is
+    /// typed into it.
+    fn show_picker(&mut self, ctx: &egui::Context) {
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        enable_paste_in_text_fields(ctx);
+        let snippets = &self.store.config().snippets;
+        match picker.show(ctx, snippets) {
+            Picked::Open => {}
+            Picked::Closed => self.picker = None,
+            Picked::Send(bytes) => {
+                self.picker = None;
+                if let Some(term) = self.tabs[self.active].terminal()
+                    && matches!(term.state, State::Connected)
+                {
+                    term.session.send(ToServer::Input(bytes));
+                }
+            }
         }
     }
 
@@ -714,7 +811,13 @@ impl eframe::App for OxtermApp {
 
         self.updater.poll();
 
-        let keyboard = self.confirm.is_none();
+        // A terminal font chosen in the settings takes effect right away.
+        if self.settings.font != self.applied_font {
+            theme::set_terminal_font(&ctx, &self.settings.font);
+            self.applied_font = self.settings.font.clone();
+        }
+
+        let keyboard = self.confirm.is_none() && self.picker.is_none();
         let mut replace = None;
         let mut changed = false;
         let tab = &mut self.tabs[self.active];
@@ -739,7 +842,13 @@ impl eframe::App for OxtermApp {
                 APP_NAME.to_string()
             }
             TabContent::Terminal(term) => {
-                let (exit, font_size) = term.show(ui, &self.rt, self.settings.font_size, keyboard);
+                let (exit, font_size) = term.show(
+                    ui,
+                    &self.rt,
+                    self.settings.font_size,
+                    &self.settings.color_scheme,
+                    keyboard,
+                );
                 if let Some(size) = font_size {
                     self.settings.font_size = size;
                     changed = true;
@@ -766,6 +875,7 @@ impl eframe::App for OxtermApp {
         if changed {
             self.settings_changed();
         }
+        self.show_picker(&ctx);
         self.show_confirm(&ctx);
         self.set_title(&ctx, title);
         self.save_settings_if_due(&ctx, false);
@@ -839,6 +949,8 @@ struct TerminalScreen {
     /// Automatic reconnects tried in a row; 0 when none is in progress.
     attempt: u32,
     connected_at: Option<Instant>,
+    /// The file browser, while open (SSH sessions only).
+    files: Option<FilesPanel>,
 }
 
 struct ActivePrompt {
@@ -865,6 +977,22 @@ impl TerminalScreen {
             unseen_output: false,
             attempt: 0,
             connected_at: None,
+            files: None,
+        }
+    }
+
+    /// Show or hide the file browser. It opens its own SFTP session on the
+    /// connection, now or as soon as the connection is up.
+    fn toggle_files(&mut self) {
+        if self.files.take().is_some() {
+            return;
+        }
+        if self.session.params.protocol != Protocol::Ssh {
+            return;
+        }
+        self.files = Some(FilesPanel::new());
+        if matches!(self.state, State::Connected) {
+            self.session.send(ToServer::OpenFiles);
         }
     }
 
@@ -928,11 +1056,13 @@ impl TerminalScreen {
         ui: &mut egui::Ui,
         rt: &tokio::runtime::Handle,
         font_size: f32,
+        scheme: &str,
         keyboard: bool,
     ) -> (Option<TerminalExit>, Option<f32>) {
         let ctx = ui.ctx().clone();
         self.unseen_output = false;
         self.view.set_font_size(font_size);
+        self.view.set_scheme(scheme);
 
         let mut exit = None;
         let mut reconnect = false;
@@ -1004,11 +1134,88 @@ impl TerminalScreen {
                 });
         }
 
+        // Files dropped onto the window are uploaded to the folder the file
+        // browser shows, opening it if needed.
+        let ssh = self.session.params.protocol == Protocol::Ssh;
+        let dropped: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if ssh && !dropped.is_empty() {
+            if self.files.is_none() {
+                self.toggle_files();
+            }
+            if let Some(panel) = &mut self.files {
+                panel.upload(dropped);
+            }
+        }
+
+        // A text field (e.g. the file browser's path) has the keyboard.
+        let text_field = ctx.text_edit_focused();
+        if keyboard && text_field && self.prompts.is_empty() {
+            enable_paste_in_text_fields(&ctx);
+        }
+
+        if let Some(panel) = &mut self.files {
+            let frame = egui::Frame::new()
+                .fill(theme::SURFACE)
+                .inner_margin(egui::Margin::symmetric(12, 10));
+            let mut close = false;
+            egui::Panel::right("files")
+                .frame(frame)
+                .resizable(true)
+                .default_size(330.0)
+                .min_size(240.0)
+                .show(ui, |ui| close = panel.show(ui));
+            if close {
+                self.files = None;
+            }
+        }
+
         let window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
-        let typing = keyboard && self.prompts.is_empty() && matches!(self.state, State::Connected);
-        let actions = egui::CentralPanel::no_frame()
-            .show(ui, |ui| self.view.show(ui, typing && window_focused))
-            .inner;
+        let typing = keyboard
+            && !text_field
+            && self.prompts.is_empty()
+            && matches!(self.state, State::Connected);
+        let panel = egui::CentralPanel::no_frame()
+            .show(ui, |ui| self.view.show(ui, typing && window_focused));
+        let actions = panel.inner;
+        // Clicking the terminal takes the keyboard back from text fields.
+        let clicked_terminal = ui.input(|i| {
+            i.pointer.primary_pressed()
+                && i
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|p| panel.response.rect.contains(p))
+        });
+        if clicked_terminal && text_field {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        // While files are dragged over the window, say what dropping does.
+        let hovering_files = ui.input(|i| !i.raw.hovered_files.is_empty());
+        if ssh && hovering_files {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("drop-hint"),
+            ));
+            let rect = panel.response.rect;
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop to upload to the server",
+                egui::FontId::proportional(20.0),
+                theme::TEXT_STRONG,
+            );
+        }
 
         for action in actions {
             match action {
@@ -1051,6 +1258,15 @@ impl TerminalScreen {
                 FromServer::Connected => {
                     self.state = State::Connected;
                     self.connected_at = Some(Instant::now());
+                    // Reopen the file browser's session after a reconnect.
+                    if self.files.is_some() {
+                        self.session.send(ToServer::OpenFiles);
+                    }
+                }
+                FromServer::Files(remote) => {
+                    if let Some(panel) = &mut self.files {
+                        panel.attach(remote);
+                    }
                 }
                 FromServer::Output(bytes) => {
                     self.view.feed(&bytes);
@@ -1071,6 +1287,9 @@ impl TerminalScreen {
                 }
                 FromServer::Closed(reason) => {
                     self.prompts.clear();
+                    if let Some(panel) = &mut self.files {
+                        panel.detach();
+                    }
                     self.closed(reason, auto_reconnect);
                 }
             }

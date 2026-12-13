@@ -8,9 +8,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod files;
+mod hosts;
 mod import;
 mod launcher;
 mod session;
+mod snippets;
 mod terminal;
 mod theme;
 mod update;
@@ -85,6 +88,9 @@ fn start_params(store: &ConfigStore) -> Result<Option<ConnectParams>, String> {
         identity: cli.identity,
         forwards: Vec::new(),
         name: None,
+        protocol: oxterm::config::Protocol::Ssh,
+        serial: None,
+        on_login: String::new(),
     }))
 }
 

@@ -19,7 +19,6 @@ use oxterm::config::Settings;
 use oxterm::input::{self, Key, Mods};
 use oxterm::links;
 
-use crate::theme;
 
 /// Space between the window edge and the character grid.
 const PADDING: f32 = 10.0;
@@ -76,6 +75,7 @@ pub struct TerminalView {
     scroll_accum: f32,
     /// The link under the mouse while Ctrl is held.
     hovered_link: Option<Link>,
+    scheme: &'static palette::Scheme,
 }
 
 impl TerminalView {
@@ -97,7 +97,13 @@ impl TerminalView {
             font_size: settings.font_size,
             scroll_accum: 0.0,
             hovered_link: None,
+            scheme: palette::named(&settings.color_scheme),
         }
+    }
+
+    /// All tabs share one colour scheme, chosen in the settings.
+    pub fn set_scheme(&mut self, name: &str) {
+        self.scheme = palette::named(name);
     }
 
     /// Feed output from the server into the emulator.
@@ -521,7 +527,7 @@ impl TerminalView {
                 std::mem::swap(&mut fg, &mut bg);
             }
             if selection.is_some_and(|s| s.contains(indexed.point)) {
-                bg = theme::SELECTION;
+                bg = palette::color32(self.scheme.selection);
             }
             let is_cursor = focused
                 && cursor.shape == CursorShape::Block
@@ -629,7 +635,7 @@ impl TerminalView {
 
     /// A palette entry, honouring colours the remote program changed (OSC 4/10/11).
     fn resolve_rgb(&self, index: usize) -> Rgb {
-        self.term.colors()[index].unwrap_or_else(|| palette::default(index))
+        self.term.colors()[index].unwrap_or_else(|| palette::color(self.scheme, index))
     }
 }
 
@@ -701,10 +707,11 @@ fn key_char(key: egui::Key) -> Option<char> {
     }
 }
 
-/// The colour scheme: xterm's layout (16 colours, the 6x6x6 cube, greys)
-/// with Oxterm's own softer basic colours.
-mod palette {
+/// Colour schemes: xterm's layout (16 colours, the 6x6x6 cube, greys) with
+/// each scheme's own basic colours, background, cursor and selection.
+pub mod palette {
     use alacritty_terminal::vte::ansi::{NamedColor, Rgb};
+    use eframe::egui::Color32;
 
     const fn rgb(hex: u32) -> Rgb {
         Rgb {
@@ -714,37 +721,127 @@ mod palette {
         }
     }
 
-    // "Oxide": softened colours of even brightness on the window's background.
-    const ANSI: [Rgb; 16] = [
-        rgb(0x1f242c), // black
-        rgb(0xf0716b), // red
-        rgb(0x8fd17a), // green
-        rgb(0xf2c46d), // yellow
-        rgb(0x6aa7f5), // blue
-        rgb(0xc98af0), // magenta
-        rgb(0x5cc8d6), // cyan
-        rgb(0xc9ced6), // white
-        rgb(0x555e6e), // bright black
-        rgb(0xff8f87), // bright red
-        rgb(0xa9e891), // bright green
-        rgb(0xffd88a), // bright yellow
-        rgb(0x8fc0ff), // bright blue
-        rgb(0xdcaaff), // bright magenta
-        rgb(0x7fe0ea), // bright cyan
-        rgb(0xf3f5f8), // bright white
+    const fn ansi(hex: [u32; 16]) -> [Rgb; 16] {
+        let mut out = [rgb(0); 16];
+        let mut i = 0;
+        while i < 16 {
+            out[i] = rgb(hex[i]);
+            i += 1;
+        }
+        out
+    }
+
+    pub struct Scheme {
+        pub name: &'static str,
+        /// Black, red, green, yellow, blue, magenta, cyan, white, then the
+        /// bright versions.
+        pub ansi: [Rgb; 16],
+        pub foreground: Rgb,
+        pub background: Rgb,
+        pub cursor: Rgb,
+        pub selection: Rgb,
+    }
+
+    /// The first is the default.
+    pub static SCHEMES: [Scheme; 7] = [
+        // Oxterm's own: softened colours of even brightness on the
+        // interface's background, with the accent as the cursor.
+        Scheme {
+            name: "Oxide",
+            ansi: ansi([
+                0x1f242c, 0xf0716b, 0x8fd17a, 0xf2c46d, 0x6aa7f5, 0xc98af0, 0x5cc8d6, 0xc9ced6,
+                0x555e6e, 0xff8f87, 0xa9e891, 0xffd88a, 0x8fc0ff, 0xdcaaff, 0x7fe0ea, 0xf3f5f8,
+            ]),
+            foreground: rgb(0xd8dce2),
+            background: rgb(0x0f1115),
+            cursor: rgb(0xff8a4c),
+            selection: rgb(0x2c3a55),
+        },
+        // The plain colours of classic terminals: black background, VGA palette.
+        Scheme {
+            name: "Classic",
+            ansi: ansi([
+                0x000000, 0xbb0000, 0x00bb00, 0xbbbb00, 0x0000bb, 0xbb00bb, 0x00bbbb, 0xbbbbbb,
+                0x555555, 0xff5555, 0x55ff55, 0xffff55, 0x5555ff, 0xff55ff, 0x55ffff, 0xffffff,
+            ]),
+            foreground: rgb(0xbbbbbb),
+            background: rgb(0x000000),
+            cursor: rgb(0x00ff00),
+            selection: rgb(0x3a3a5a),
+        },
+        Scheme {
+            name: "Dracula",
+            ansi: ansi([
+                0x21222c, 0xff5555, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xff79c6, 0x8be9fd, 0xf8f8f2,
+                0x6272a4, 0xff6e6e, 0x69ff94, 0xffffa5, 0xd6acff, 0xff92df, 0xa4ffff, 0xffffff,
+            ]),
+            foreground: rgb(0xf8f8f2),
+            background: rgb(0x282a36),
+            cursor: rgb(0xf8f8f2),
+            selection: rgb(0x44475a),
+        },
+        Scheme {
+            name: "Gruvbox Dark",
+            ansi: ansi([
+                0x282828, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984,
+                0x928374, 0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
+            ]),
+            foreground: rgb(0xebdbb2),
+            background: rgb(0x282828),
+            cursor: rgb(0xebdbb2),
+            selection: rgb(0x504945),
+        },
+        Scheme {
+            name: "Nord",
+            ansi: ansi([
+                0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0,
+                0x4c566a, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
+            ]),
+            foreground: rgb(0xd8dee9),
+            background: rgb(0x2e3440),
+            cursor: rgb(0xd8dee9),
+            selection: rgb(0x434c5e),
+        },
+        Scheme {
+            name: "Solarized Dark",
+            ansi: SOLARIZED,
+            foreground: rgb(0x839496),
+            background: rgb(0x002b36),
+            cursor: rgb(0x93a1a1),
+            selection: rgb(0x073642),
+        },
+        Scheme {
+            name: "Solarized Light",
+            ansi: SOLARIZED,
+            foreground: rgb(0x657b83),
+            background: rgb(0xfdf6e3),
+            cursor: rgb(0x586e75),
+            selection: rgb(0xeee8d5),
+        },
     ];
 
-    const FOREGROUND: Rgb = rgb(0xd8dce2);
-    /// Same as the interface's `theme::BG`, so the terminal and tabs blend.
-    const BACKGROUND: Rgb = rgb(0x0f1115);
-    /// The accent: a glowing oxide block.
-    const CURSOR: Rgb = rgb(0xff8a4c);
+    const SOLARIZED: [Rgb; 16] = ansi([
+        0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5, 0x002b36,
+        0xcb4b16, 0x586e75, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,
+    ]);
 
-    /// Default colour for a palette index: 0-15 ANSI, 16-231 the 6x6x6
-    /// colour cube, 232-255 greys, then the named special colours.
-    pub fn default(index: usize) -> Rgb {
+    /// The scheme called `name`; the default for an empty or unknown name.
+    pub fn named(name: &str) -> &'static Scheme {
+        SCHEMES
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name.trim()))
+            .unwrap_or(&SCHEMES[0])
+    }
+
+    pub fn color32(c: Rgb) -> Color32 {
+        Color32::from_rgb(c.r, c.g, c.b)
+    }
+
+    /// Colour for a palette index: 0-15 ANSI, 16-231 the 6x6x6 colour
+    /// cube, 232-255 greys, then the named special colours.
+    pub fn color(scheme: &Scheme, index: usize) -> Rgb {
         match index {
-            0..16 => ANSI[index],
+            0..16 => scheme.ansi[index],
             16..232 => {
                 let i = index - 16;
                 let level = |v: usize| if v == 0 { 0 } else { (55 + v * 40) as u8 };
@@ -758,16 +855,16 @@ mod palette {
                 let v = (8 + (index - 232) * 10) as u8;
                 Rgb { r: v, g: v, b: v }
             }
-            i if i == NamedColor::Foreground as usize => FOREGROUND,
-            i if i == NamedColor::Background as usize => BACKGROUND,
-            i if i == NamedColor::Cursor as usize => CURSOR,
-            i if i == NamedColor::BrightForeground as usize => ANSI[15],
-            i if i == NamedColor::DimForeground as usize => dim(FOREGROUND),
+            i if i == NamedColor::Foreground as usize => scheme.foreground,
+            i if i == NamedColor::Background as usize => scheme.background,
+            i if i == NamedColor::Cursor as usize => scheme.cursor,
+            i if i == NamedColor::BrightForeground as usize => scheme.ansi[15],
+            i if i == NamedColor::DimForeground as usize => dim(scheme.foreground),
             // DimBlack..DimWhite follow Cursor in order.
             i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) => {
-                dim(ANSI[i - NamedColor::DimBlack as usize])
+                dim(scheme.ansi[i - NamedColor::DimBlack as usize])
             }
-            _ => FOREGROUND,
+            _ => scheme.foreground,
         }
     }
 
@@ -785,6 +882,7 @@ mod palette {
 
         #[test]
         fn cube_and_greys_match_xterm() {
+            let default = |i| color(&SCHEMES[0], i);
             assert_eq!(default(16), Rgb { r: 0, g: 0, b: 0 });
             assert_eq!(default(196), Rgb { r: 255, g: 0, b: 0 });
             assert_eq!(
@@ -804,6 +902,17 @@ mod palette {
                     b: 238
                 }
             );
+        }
+
+        #[test]
+        fn schemes_are_found_by_name() {
+            assert_eq!(named("dracula").name, "Dracula");
+            assert_eq!(named("").name, "Oxide");
+            assert_eq!(named("no such scheme").name, "Oxide");
+            let names: Vec<_> = SCHEMES.iter().map(|s| s.name.to_lowercase()).collect();
+            let mut unique = names.clone();
+            unique.dedup();
+            assert_eq!(names, unique);
         }
     }
 }

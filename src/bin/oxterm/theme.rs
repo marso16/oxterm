@@ -40,16 +40,15 @@ pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xc4, 0x6d);
 pub const RED: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
 pub const BLUE: Color32 = Color32::from_rgb(0x6f, 0xb8, 0xff);
 
-/// Text selection in the terminal.
-pub const SELECTION: Color32 = Color32::from_rgb(0x2c, 0x3a, 0x55);
 
 pub const RADIUS: u8 = 6;
 
 // ---------------------------------------------------------------- applying
 
 /// Install the theme and fonts. Call once at start-up.
-pub fn apply(ctx: &egui::Context) {
-    install_fonts(ctx);
+/// `font` is the terminal font's name from the settings (empty: automatic).
+pub fn apply(ctx: &egui::Context, font: &str) {
+    install_fonts(ctx, font);
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, style);
 }
@@ -136,9 +135,53 @@ fn style(style: &mut egui::Style) {
     w.open = w.active;
 }
 
+/// Monospace fonts that may be installed, by name and file. Fonts are read
+/// from the system at start-up, never bundled, so the exe stays small.
+const MONO_FONTS: [(&str, &[&str]); 10] = [
+    ("Cascadia Mono", &["CascadiaMono.ttf"]),
+    ("Cascadia Code", &["CascadiaCode.ttf"]),
+    ("Consolas", &["consola.ttf"]),
+    ("Lucida Console", &["lucon.ttf"]),
+    ("Courier New", &["cour.ttf"]),
+    ("JetBrains Mono", &["JetBrainsMono-Regular.ttf", "JetBrainsMono[wght].ttf"]),
+    ("Fira Code", &["FiraCode-Regular.ttf", "FiraCode[wght].ttf"]),
+    ("Source Code Pro", &["SourceCodePro-Regular.ttf"]),
+    ("Hack", &["Hack-Regular.ttf"]),
+    ("DejaVu Sans Mono", &["DejaVuSansMono.ttf"]),
+];
+
+/// Used when no font is chosen, in this order.
+const AUTO_FONTS: [&str; 2] = ["Cascadia Mono", "Consolas"];
+
+/// The installed monospace fonts, for the font list in the settings.
+/// Looked up once; fonts installed while Oxterm runs show after a restart.
+pub fn available_fonts() -> &'static [&'static str] {
+    static FONTS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        MONO_FONTS
+            .iter()
+            .filter(|(_, files)| font_file(files).is_some())
+            .map(|(name, _)| *name)
+            .collect()
+    })
+}
+
+/// The first of `files` found in the system or per-user font folder.
+fn font_file(files: &[&str]) -> Option<std::path::PathBuf> {
+    font_dirs()
+        .iter()
+        .flat_map(|d| files.iter().map(move |f| d.join(f)))
+        .find(|p| p.is_file())
+}
+
+/// Switch the terminal font, e.g. after it was changed in the settings.
+pub fn set_terminal_font(ctx: &egui::Context, font: &str) {
+    install_fonts(ctx, font);
+}
+
 /// Prefer the system's own fonts when they're installed; egui's built-in
 /// fonts stay behind them for anything they lack (symbols, other scripts).
-fn install_fonts(ctx: &egui::Context) {
+fn install_fonts(ctx: &egui::Context, mono: &str) {
     let mut fonts = FontDefinitions::default();
     let mut add = |name: &str, family: FontFamily, candidates: &[std::path::PathBuf]| {
         if let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) {
@@ -152,28 +195,43 @@ fn install_fonts(ctx: &egui::Context) {
                 .insert(0, name.into());
         }
     };
-    let dir = system_font_dir();
-    let at = |files: &[&str]| -> Vec<std::path::PathBuf> {
-        dir.iter()
-            .flat_map(|d| files.iter().map(move |f| d.join(f)))
-            .collect()
-    };
-    add("ui", FontFamily::Proportional, &at(&["segoeui.ttf"]));
-    add(
-        "mono",
-        FontFamily::Monospace,
-        &at(&["CascadiaMono.ttf", "consola.ttf"]),
-    );
+    let ui_font: Vec<_> = font_file(&["segoeui.ttf"]).into_iter().collect();
+    add("ui", FontFamily::Proportional, &ui_font);
+    // The chosen font if it's installed, else the automatic choice.
+    let wanted = MONO_FONTS
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(mono.trim()))
+        .chain(
+            MONO_FONTS
+                .iter()
+                .filter(|(name, _)| AUTO_FONTS.contains(name)),
+        );
+    let mono_font: Vec<_> = wanted
+        .filter_map(|(_, files)| font_file(files))
+        .take(1)
+        .collect();
+    add("mono", FontFamily::Monospace, &mono_font);
     ctx.set_fonts(fonts);
 }
 
-fn system_font_dir() -> Option<std::path::PathBuf> {
-    if cfg!(windows) {
-        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
-        Some(std::path::PathBuf::from(windir).join("Fonts"))
-    } else {
-        None
+/// Where fonts are installed: for everyone, and (since Windows 10 1809) for
+/// the current user only.
+fn font_dirs() -> Vec<std::path::PathBuf> {
+    if !cfg!(windows) {
+        return Vec::new();
     }
+    let mut dirs = Vec::new();
+    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    dirs.push(std::path::PathBuf::from(windir).join("Fonts"));
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(
+            std::path::PathBuf::from(local)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts"),
+        );
+    }
+    dirs
 }
 
 // ----------------------------------------------------------------- widgets

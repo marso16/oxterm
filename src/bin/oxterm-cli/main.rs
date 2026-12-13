@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use oxterm::config::ConfigStore;
+use oxterm::config::{ConfigStore, Protocol};
 use oxterm::forward::{self, Forward, Kind, RemoteTable};
 use oxterm::prompt::Prompter;
 use oxterm::ssh::{self, SharedPrompter};
@@ -105,6 +105,12 @@ impl Cli {
                 .config()
                 .find(name)
                 .with_context(|| format!("no saved session named '{name}'"))?;
+            if saved.protocol != Protocol::Ssh {
+                bail!(
+                    "'{name}' is a {} session; open it in the Oxterm window",
+                    saved.protocol.label()
+                );
+            }
             // With --session there is no destination, so a first positional
             // word belongs to the command.
             let command: Vec<String> =

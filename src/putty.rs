@@ -10,8 +10,9 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 
-use crate::config::{Config, SavedSession};
+use crate::config::{Config, Protocol, SavedSession};
 use crate::forward::{Forward, Kind};
+use crate::serial::{Flow, Parity, SerialConfig, StopBits};
 
 /// The registry path PuTTY uses (`PUTTY_REG_POS` + `\Sessions`).
 pub const SESSIONS_KEY: &str = r"Software\SimonTatham\PuTTY\Sessions";
@@ -30,12 +31,23 @@ pub struct PuttySession {
     pub key_file: Option<PathBuf>,
     /// Port forwards PuTTY could start; ones Oxterm can't read are skipped.
     pub forwards: Vec<Forward>,
+    /// For serial sessions: the line (e.g. "COM3") and its settings.
+    pub serial: Option<(String, SerialConfig)>,
 }
 
 impl PuttySession {
-    /// Oxterm only speaks SSH.
     pub fn is_ssh(&self) -> bool {
         self.protocol == "ssh"
+    }
+
+    /// The Oxterm protocol for this session, if Oxterm has it.
+    fn oxterm_protocol(&self) -> Option<Protocol> {
+        match self.protocol.as_str() {
+            "ssh" => Some(Protocol::Ssh),
+            "telnet" => Some(Protocol::Telnet),
+            "serial" => Some(Protocol::Serial),
+            _ => None,
+        }
     }
 
     /// Build from raw registry values. `get_str`/`get_u32` look up a value
@@ -65,10 +77,42 @@ impl PuttySession {
             .map(|p| p.trim().to_ascii_lowercase())
             .filter(|p| !p.is_empty() && p != "default")
             .unwrap_or_else(|| "ssh".to_string());
+        let default_port = if protocol == "telnet" { 23 } else { 22 };
         let port = get_u32("PortNumber")
             .and_then(|p| u16::try_from(p).ok())
             .filter(|&p| p != 0)
-            .unwrap_or(22);
+            .unwrap_or(default_port);
+        // PuTTY's serial settings, with its defaults when missing.
+        let serial = (protocol == "serial").then(|| {
+            let line = get_str("SerialLine").unwrap_or_default().trim().to_string();
+            let config = SerialConfig {
+                speed: get_u32("SerialSpeed").filter(|&s| s > 0).unwrap_or(9600),
+                data_bits: get_u32("SerialDataBits")
+                    .and_then(|b| u8::try_from(b).ok())
+                    .filter(|b| (5..=8).contains(b))
+                    .unwrap_or(8),
+                // Stored in half bits: 2 = 1, 3 = 1.5, 4 = 2.
+                stop_bits: match get_u32("SerialStopHalfbits") {
+                    Some(3) => StopBits::OneAndHalf,
+                    Some(4) => StopBits::Two,
+                    _ => StopBits::One,
+                },
+                parity: match get_u32("SerialParity") {
+                    Some(1) => Parity::Odd,
+                    Some(2) => Parity::Even,
+                    Some(3) => Parity::Mark,
+                    Some(4) => Parity::Space,
+                    _ => Parity::None,
+                },
+                flow: match get_u32("SerialFlowControl") {
+                    Some(0) => Flow::None,
+                    Some(2) => Flow::RtsCts,
+                    Some(3) => Flow::DsrDtr,
+                    _ => Flow::XonXoff,
+                },
+            };
+            (line, config)
+        });
         let key_file = get_str("PublicKeyFile")
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
@@ -84,18 +128,21 @@ impl PuttySession {
             protocol,
             key_file,
             forwards,
+            serial,
         })
     }
 
     /// Why this session can't be imported, if it can't.
     pub fn problem(&self) -> Option<String> {
-        if !self.is_ssh() {
-            return Some(format!("{} sessions aren't supported", self.protocol));
+        match self.oxterm_protocol() {
+            None => Some(format!("{} sessions aren't supported", self.protocol)),
+            Some(Protocol::Serial) => match &self.serial {
+                Some((line, _)) if !line.is_empty() => None,
+                _ => Some("no serial line".into()),
+            },
+            Some(_) if self.host.is_empty() => Some("no host name".into()),
+            Some(_) => None,
         }
-        if self.host.is_empty() {
-            return Some("no host name".into());
-        }
-        None
     }
 
     /// Convert to an Oxterm session in `folder`, choosing a name that
@@ -109,14 +156,31 @@ impl PuttySession {
             name = format!("{} ({n})", self.name);
             n += 1;
         }
+        let protocol = self.oxterm_protocol().unwrap_or_default();
+        let ssh = protocol == Protocol::Ssh;
+        let (host, serial) = match (&self.serial, protocol) {
+            (Some((line, config)), Protocol::Serial) => (line.clone(), Some(*config)),
+            _ => (self.host.clone(), None),
+        };
         SavedSession {
             name,
             folder: folder.to_string(),
-            host: self.host.clone(),
-            port: self.port,
-            user: self.user.clone(),
-            identity: self.key_file.clone(),
-            forwards: self.forwards.clone(),
+            protocol,
+            host,
+            port: if protocol == Protocol::Serial {
+                22
+            } else {
+                self.port
+            },
+            user: if ssh { self.user.clone() } else { String::new() },
+            identity: if ssh { self.key_file.clone() } else { None },
+            forwards: if ssh {
+                self.forwards.clone()
+            } else {
+                Vec::new()
+            },
+            serial,
+            on_login: String::new(),
         }
     }
 }
@@ -389,6 +453,18 @@ mod tests {
 "Protocol"="telnet"
 "PortNumber"=dword:00000017
 
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\x-console]
+"Protocol"="serial"
+"SerialLine"="COM4"
+"SerialSpeed"=dword:0001c200
+"SerialParity"=dword:00000002
+"SerialStopHalfbits"=dword:00000004
+"SerialFlowControl"=dword:00000000
+
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\y-raw]
+"HostName"="10.0.0.3"
+"Protocol"="raw"
+
 [HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Jumplist]
 "Recent sessions"="pi"
 "#;
@@ -399,7 +475,7 @@ mod tests {
         let names: Vec<_> = sessions.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
-            ["old switch", "pi", "Web server"],
+            ["old switch", "pi", "Web server", "x-console", "y-raw"],
             "sorted, defaults skipped"
         );
 
@@ -432,7 +508,19 @@ mod tests {
         assert!(pi.is_ssh());
 
         let telnet = &sessions[0];
-        assert!(telnet.problem().unwrap().contains("telnet"));
+        assert!(telnet.problem().is_none());
+        let saved = telnet.to_saved("PuTTY", &Config::default(), &[]);
+        assert_eq!(saved.protocol, Protocol::Telnet);
+        assert_eq!((saved.host.as_str(), saved.port), ("10.0.0.2", 23));
+
+        let console = &sessions[3];
+        assert!(console.problem().is_none());
+        let saved = console.to_saved("PuTTY", &Config::default(), &[]);
+        assert_eq!(saved.protocol, Protocol::Serial);
+        assert_eq!(saved.host, "COM4");
+        assert_eq!(saved.serial.unwrap().to_string(), "115200 8E2");
+
+        assert!(sessions[4].problem().unwrap().contains("raw"));
     }
 
     #[test]
@@ -488,6 +576,7 @@ mod tests {
             protocol: "ssh".into(),
             key_file: None,
             forwards: Vec::new(),
+            serial: None,
         };
         let mut config = Config::default();
         assert_eq!(s.to_saved("PuTTY", &config, &[]).name, "Web");

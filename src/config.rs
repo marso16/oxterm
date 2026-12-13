@@ -21,6 +21,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::forward::{self, Forward};
+use crate::serial::SerialConfig;
 
 pub const PORTABLE_FILE_NAME: &str = "oxterm.toml";
 
@@ -30,6 +31,34 @@ pub struct Config {
     pub settings: Settings,
     #[serde(rename = "session", skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<SavedSession>,
+    /// Saved commands, sent to a terminal from the snippets list.
+    #[serde(rename = "snippet", skip_serializing_if = "Vec::is_empty")]
+    pub snippets: Vec<Snippet>,
+}
+
+/// A saved command. Sent as if typed; `enter` presses Enter after it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Snippet {
+    pub name: String,
+    pub command: String,
+    #[serde(default = "yes")]
+    pub enter: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Snippet {
+    /// The bytes to send to the terminal. Each line ends with Enter (CR);
+    /// the last only if `enter` is set.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut text = self.command.replace("\r\n", "\n").replace('\n', "\r");
+        if self.enter {
+            text.push('\r');
+        }
+        text.into_bytes()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -46,6 +75,10 @@ pub struct Settings {
     pub auto_reconnect: bool,
     /// Look for a newer release when Oxterm starts (Windows only).
     pub check_updates: bool,
+    /// The terminal's colour scheme, by name (see the GUI's schemes).
+    pub color_scheme: String,
+    /// The terminal font's name; empty picks the best installed one.
+    pub font: String,
 }
 
 impl Settings {
@@ -83,17 +116,57 @@ impl Default for Settings {
             window_height: 470.0,
             auto_reconnect: true,
             check_updates: true,
+            color_scheme: String::new(),
+            font: String::new(),
         }
+    }
+}
+
+/// How a session connects.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    #[default]
+    Ssh,
+    Telnet,
+    Serial,
+}
+
+impl Protocol {
+    pub const ALL: [Protocol; 3] = [Protocol::Ssh, Protocol::Telnet, Protocol::Serial];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Ssh => "SSH",
+            Protocol::Telnet => "Telnet",
+            Protocol::Serial => "Serial",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Protocol::Telnet => 23,
+            _ => 22,
+        }
+    }
+
+    fn is_ssh(&self) -> bool {
+        *self == Protocol::Ssh
     }
 }
 
 /// A saved connection. Names are unique (case-insensitively); the folder only
 /// groups sessions in the list, with `/` separating nested folders.
+///
+/// For serial sessions, `host` holds the serial line ("COM3") and `serial`
+/// its settings; `port`, `user`, `identity` and `forwards` are unused.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SavedSession {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub folder: String,
+    #[serde(default, skip_serializing_if = "Protocol::is_ssh")]
+    pub protocol: Protocol,
     pub host: String,
     #[serde(default = "default_port")]
     pub port: u16,
@@ -107,6 +180,12 @@ pub struct SavedSession {
     /// [`crate::forward`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<Forward>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<SerialConfig>,
+    /// Typed into the shell once it's open, one command per line, e.g.
+    /// `cd /var/www`. Not for passwords: the file isn't encrypted.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub on_login: String,
 }
 
 fn default_port() -> u16 {
@@ -118,6 +197,12 @@ impl SavedSession {
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
             return Err("Enter a session name.".into());
+        }
+        if self.protocol == Protocol::Serial {
+            if self.host.trim().is_empty() {
+                return Err("Enter the serial line, e.g. COM3.".into());
+            }
+            return self.serial.unwrap_or_default().validate();
         }
         if self.host.trim().is_empty() {
             return Err("Enter a host name.".into());
@@ -321,6 +406,9 @@ mod tests {
             user: "ubuntu".into(),
             identity: None,
             forwards: Vec::new(),
+            protocol: Protocol::Ssh,
+            serial: None,
+            on_login: String::new(),
         }
     }
 
@@ -462,6 +550,65 @@ mod tests {
         // A mistyped forward is reported, not silently dropped.
         let bad = "[[session]]\nname = \"db\"\nhost = \"h\"\nforwards = [\"L 5432\"]\n";
         assert!(toml::from_str::<Config>(bad).is_err());
+    }
+
+    #[test]
+    fn telnet_serial_and_snippets_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut store = ConfigStore::load(path.clone());
+        let mut telnet = session("switch");
+        telnet.protocol = Protocol::Telnet;
+        telnet.port = 23;
+        let mut console = session("console");
+        console.protocol = Protocol::Serial;
+        console.host = "COM3".into();
+        console.serial = Some(SerialConfig {
+            speed: 115_200,
+            ..Default::default()
+        });
+        let snippet = Snippet {
+            name: "Disk".into(),
+            command: "df -h".into(),
+            enter: true,
+        };
+        store
+            .update(|c| {
+                c.upsert(None, telnet.clone())?;
+                c.upsert(None, console.clone())?;
+                c.snippets.push(snippet.clone());
+                Ok(())
+            })
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("protocol = \"telnet\""), "{text}");
+        let loaded = ConfigStore::load(path);
+        assert_eq!(loaded.config().sessions, vec![telnet, console]);
+        assert_eq!(loaded.config().snippets, vec![snippet]);
+        // SSH, the default, isn't written out.
+        let mut ssh = session("x");
+        ssh.on_login = "cd /srv".into();
+        let text = toml::to_string(&ssh).unwrap();
+        assert!(!text.contains("protocol"), "{text}");
+    }
+
+    #[test]
+    fn snippets_become_keystrokes() {
+        let s = Snippet {
+            name: "x".into(),
+            command: "cd /tmp\nls".into(),
+            enter: true,
+        };
+        assert_eq!(s.bytes(), b"cd /tmp\rls\r");
+        let s = Snippet {
+            enter: false,
+            command: "a\r\nb".into(),
+            ..s
+        };
+        assert_eq!(s.bytes(), b"a\rb");
+        let parsed: Config =
+            toml::from_str("[[snippet]]\nname = \"up\"\ncommand = \"uptime\"\n").unwrap();
+        assert!(parsed.snippets[0].enter, "Enter is on unless turned off");
     }
 
     #[test]

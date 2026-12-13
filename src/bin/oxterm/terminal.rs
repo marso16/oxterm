@@ -19,8 +19,10 @@ use oxterm::config::Settings;
 use oxterm::input::{self, Key, Mods};
 use oxterm::links;
 
+use crate::theme;
+
 /// Space between the window edge and the character grid.
-const PADDING: f32 = 4.0;
+const PADDING: f32 = 10.0;
 /// Longest wrapped line searched for a link, in rows.
 const MAX_LINK_ROWS: i32 = 100;
 /// Longest OSC 8 link followed across cells.
@@ -519,10 +521,7 @@ impl TerminalView {
                 std::mem::swap(&mut fg, &mut bg);
             }
             if selection.is_some_and(|s| s.contains(indexed.point)) {
-                (fg, bg) = (
-                    default_bg,
-                    self.resolve(Color::Named(NamedColor::Foreground)),
-                );
+                bg = theme::SELECTION;
             }
             let is_cursor = focused
                 && cursor.shape == CursorShape::Block
@@ -702,8 +701,8 @@ fn key_char(key: egui::Key) -> Option<char> {
     }
 }
 
-/// The colour scheme: a dark background with xterm-like colours, softened
-/// for readability (pure xterm blue is hard to read on black).
+/// The colour scheme: xterm's layout (16 colours, the 6x6x6 cube, greys)
+/// with Oxterm's own softer basic colours.
 mod palette {
     use alacritty_terminal::vte::ansi::{NamedColor, Rgb};
 
@@ -715,28 +714,31 @@ mod palette {
         }
     }
 
+    // "Oxide": softened colours of even brightness on the window's background.
     const ANSI: [Rgb; 16] = [
-        rgb(0x1c1c1c), // black
-        rgb(0xd0453c), // red
-        rgb(0x5fae4c), // green
-        rgb(0xd7af3c), // yellow
-        rgb(0x4a7fd4), // blue
-        rgb(0xb05fbe), // magenta
-        rgb(0x3fa9b5), // cyan
-        rgb(0xd0d0d0), // white
-        rgb(0x707070), // bright black
-        rgb(0xff6b5e), // bright red
-        rgb(0x8ad86f), // bright green
-        rgb(0xffd866), // bright yellow
-        rgb(0x7aa8ff), // bright blue
-        rgb(0xdd8ae8), // bright magenta
-        rgb(0x6fdbe6), // bright cyan
-        rgb(0xffffff), // bright white
+        rgb(0x1f242c), // black
+        rgb(0xf0716b), // red
+        rgb(0x8fd17a), // green
+        rgb(0xf2c46d), // yellow
+        rgb(0x6aa7f5), // blue
+        rgb(0xc98af0), // magenta
+        rgb(0x5cc8d6), // cyan
+        rgb(0xc9ced6), // white
+        rgb(0x555e6e), // bright black
+        rgb(0xff8f87), // bright red
+        rgb(0xa9e891), // bright green
+        rgb(0xffd88a), // bright yellow
+        rgb(0x8fc0ff), // bright blue
+        rgb(0xdcaaff), // bright magenta
+        rgb(0x7fe0ea), // bright cyan
+        rgb(0xf3f5f8), // bright white
     ];
 
-    const FOREGROUND: Rgb = rgb(0xd0d0d0);
-    const BACKGROUND: Rgb = rgb(0x121212);
-    const CURSOR: Rgb = rgb(0xe0e0e0);
+    const FOREGROUND: Rgb = rgb(0xd8dce2);
+    /// Same as the interface's `theme::BG`, so the terminal and tabs blend.
+    const BACKGROUND: Rgb = rgb(0x0f1115);
+    /// The accent: a glowing oxide block.
+    const CURSOR: Rgb = rgb(0xff8a4c);
 
     /// Default colour for a palette index: 0-15 ANSI, 16-231 the 6x6x6
     /// colour cube, 232-255 greys, then the named special colours.

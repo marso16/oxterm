@@ -3,12 +3,11 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Align2, Color32, RichText};
+use eframe::egui::{self, Align2, RichText};
 use oxterm::config::ConfigStore;
 use oxterm::putty::{self, PuttySession};
 
-const WARN: Color32 = Color32::from_rgb(0xff, 0xd8, 0x66);
-const ERROR: Color32 = Color32::from_rgb(0xff, 0x6b, 0x5e);
+use crate::theme::{self, AMBER as WARN, RED as ERROR};
 
 struct Row {
     session: PuttySession,
@@ -157,7 +156,11 @@ impl ImportDialog {
 
     fn contents(&mut self, ui: &mut egui::Ui, store: &mut ConfigStore) -> ImportOutcome {
         // Sources.
-        if cfg!(windows) && ui.button("Scan PuTTY on this PC").clicked() {
+        if cfg!(windows)
+            && ui
+                .add(theme::secondary_button("Scan PuTTY on this PC"))
+                .clicked()
+        {
             self.load_registry(store);
         }
         ui.horizontal(|ui| {
@@ -165,9 +168,10 @@ impl ImportDialog {
             ui.add(
                 egui::TextEdit::singleline(&mut self.reg_path)
                     .hint_text("exported with regedit")
-                    .desired_width(320.0),
+                    .margin(egui::Margin::symmetric(9, 6))
+                    .desired_width(300.0),
             );
-            if ui.button("Browse…").clicked()
+            if ui.add(theme::secondary_button("Browse…")).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Registry export", &["reg"])
                     .pick_file()
@@ -175,14 +179,18 @@ impl ImportDialog {
                 self.reg_path = path.display().to_string();
                 self.load_reg_file(store);
             }
-            if ui.button("Load").clicked() {
+            if ui.add(theme::secondary_button("Load")).clicked() {
                 self.load_reg_file(store);
             }
         });
-        ui.weak(format!(
-            r"To move sessions from another PC: in regedit there, export HKEY_CURRENT_USER\{}",
-            putty::SESSIONS_KEY
-        ));
+        ui.label(
+            RichText::new(format!(
+                r"To move sessions from another PC: in regedit there, export HKEY_CURRENT_USER\{}",
+                putty::SESSIONS_KEY
+            ))
+            .size(11.5)
+            .color(theme::TEXT_FAINT),
+        );
         if let Some(e) = &self.error {
             ui.colored_label(ERROR, e);
         }
@@ -221,7 +229,7 @@ impl ImportDialog {
                         ui.checkbox(&mut row.selected, RichText::new(&s.name).strong());
                     });
                     ui.indent(("row", &s.name), |ui| {
-                        ui.weak(target);
+                        ui.label(RichText::new(target).monospace().color(theme::TEXT_DIM));
                         if let Some(key) = &s.key_file {
                             ui.weak(format!("key: {}", key.display()));
                         }
@@ -246,12 +254,12 @@ impl ImportDialog {
         ui.horizontal(|ui| {
             let import = ui.add_enabled(
                 count > 0,
-                egui::Button::new(format!("Import {count} session{plural}")),
+                theme::primary_button(&format!("Import {count} session{plural}")),
             );
             if import.clicked() {
                 outcome = self.import(store);
             }
-            if ui.button("Cancel").clicked() {
+            if ui.add(theme::secondary_button("Cancel")).clicked() {
                 outcome = ImportOutcome::Cancelled;
             }
         });

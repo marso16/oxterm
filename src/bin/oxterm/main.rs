@@ -12,6 +12,7 @@ mod import;
 mod launcher;
 mod session;
 mod terminal;
+mod theme;
 
 use std::path::PathBuf;
 
@@ -95,7 +96,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Oxterm")
             .with_inner_size([settings.window_width, settings.window_height])
-            .with_min_inner_size([320.0, 200.0]),
+            .with_min_inner_size([420.0, 260.0])
+            .with_icon(theme::icon()),
         // Let Ctrl+C/V/X reach the terminal as control characters instead of
         // being turned into copy/paste/cut. See terminal.rs for shortcuts.
         clipboard_shortcuts: false,

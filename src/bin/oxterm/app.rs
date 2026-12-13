@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, Color32, Key, RichText, ViewportCommand};
+use eframe::egui::{self, Color32, Key, RichText, ViewportCommand};
 use oxterm::config::{ConfigStore, Settings};
 
 use crate::launcher::Launcher;
@@ -15,6 +15,7 @@ use crate::session::{
     CloseReason, ConnectParams, FromServer, PromptKind, PromptRequest, Session, ToServer,
 };
 use crate::terminal::{Action, TerminalView};
+use crate::theme;
 
 const APP_NAME: &str = "Oxterm";
 /// Settings are saved this long after the last change (zoom, resize, ...),
@@ -22,9 +23,6 @@ const APP_NAME: &str = "Oxterm";
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// Longer tab labels are shortened with "…".
 const MAX_TAB_LABEL: usize = 24;
-
-const ACTIVITY: Color32 = Color32::from_rgb(0x6f, 0xb8, 0xff);
-const WARNING: Color32 = Color32::from_rgb(0xff, 0xd8, 0x66);
 
 pub struct OxtermApp {
     rt: tokio::runtime::Handle,
@@ -129,6 +127,7 @@ impl OxtermApp {
     ) -> Self {
         // Ctrl+= / Ctrl+- zoom the terminal font, not the whole interface.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        crate::theme::apply(&cc.egui_ctx);
         let settings = store.config().settings.clone();
         let first = match start {
             Ok(Some(params)) => TabContent::Terminal(Box::new(TerminalScreen::start(
@@ -314,74 +313,42 @@ impl OxtermApp {
         }
     }
 
-    /// The row of tabs with a close button on each and "+" at the end.
+    /// The tab strip: rounded tabs with a status dot and a close button,
+    /// and "+" at the end. The active tab shares the terminal's background.
     fn tab_bar(&mut self, ui: &mut egui::Ui) -> Option<TabAction> {
         let mut action = None;
         let closable =
             !(self.tabs.len() == 1 && matches!(self.tabs[0].content, TabContent::Launcher(_)));
-        egui::Panel::top("tabs").show(ui, |ui| {
-            egui::ScrollArea::horizontal()
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for (i, tab) in self.tabs.iter().enumerate() {
-                            let (text, tooltip) = tab_label(tab);
-                            let selected = i == self.active;
-                            let response =
-                                ui.selectable_label(selected, text).on_hover_text(tooltip);
-                            // Clicking a tab must not leave keyboard focus on it,
-                            // or Space/Enter typed into the terminal would "click"
-                            // it again.
-                            response.surrender_focus();
-                            if response.clicked() {
-                                action = Some(TabAction::Select(i));
-                            }
-                            if response.middle_clicked() && closable {
-                                action = Some(TabAction::Close(i));
-                            }
-                            response.context_menu(|ui| {
-                                if let TabContent::Terminal(term) = &tab.content {
-                                    if ui.button("Duplicate").clicked() {
-                                        action = Some(TabAction::Duplicate(i));
-                                    }
-                                    let closed = !term.is_live();
-                                    if ui
-                                        .add_enabled(closed, egui::Button::new("Reconnect"))
-                                        .clicked()
-                                    {
-                                        action = Some(TabAction::Reconnect(i));
-                                    }
-                                    ui.separator();
-                                }
-                                if ui
-                                    .add_enabled(closable, egui::Button::new("Close"))
-                                    .clicked()
+        let strip = egui::Frame::new()
+            .fill(theme::CHROME)
+            .inner_margin(egui::Margin {
+                left: 8,
+                right: 8,
+                top: 6,
+                bottom: 0,
+            });
+        egui::Panel::top("tabs")
+            .frame(strip)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                egui::ScrollArea::horizontal()
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (i, tab) in self.tabs.iter().enumerate() {
+                                if let Some(a) = tab_widget(ui, tab, i, i == self.active, closable)
                                 {
-                                    action = Some(TabAction::Close(i));
-                                }
-                            });
-                            if closable {
-                                let close = ui
-                                    .add(egui::Button::new("×").frame(false).small())
-                                    .on_hover_text("Close tab (Ctrl+Shift+W)");
-                                close.surrender_focus();
-                                if close.clicked() {
-                                    action = Some(TabAction::Close(i));
+                                    action = Some(a);
                                 }
                             }
-                            ui.add_space(6.0);
-                        }
-                        let new = ui
-                            .add(egui::Button::new("+").frame(false))
-                            .on_hover_text("New tab (Ctrl+Shift+T)");
-                        new.surrender_focus();
-                        if new.clicked() {
-                            action = Some(TabAction::New);
-                        }
+                            ui.add_space(4.0);
+                            if new_tab_button(ui) {
+                                action = Some(TabAction::New);
+                            }
+                        });
                     });
-                });
-        });
+            });
         action
     }
 
@@ -396,12 +363,11 @@ impl OxtermApp {
                     self.confirm = None;
                     return;
                 };
-                let (label, _) = tab_label(tab);
                 (
                     "Close tab",
                     format!(
                         "Close '{}'? Its session will be disconnected.",
-                        label.text()
+                        tab_look(tab).text
                     ),
                     "Close tab",
                 )
@@ -421,25 +387,22 @@ impl OxtermApp {
             }
         };
 
-        let mut answer = None;
-        egui::Window::new(title)
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(message);
-                ui.add_space(8.0);
-                let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                let escape = ui.input(|i| i.key_pressed(Key::Escape));
-                ui.horizontal(|ui| {
-                    if ui.button(button).clicked() || enter {
-                        answer = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() || escape {
-                        answer = Some(false);
-                    }
-                });
+        let answer = theme::modal(ctx, "confirm", title, theme::AMBER, |ui| {
+            ui.label(message);
+            ui.add_space(14.0);
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            let escape = ui.input(|i| i.key_pressed(Key::Escape));
+            let mut answer = None;
+            ui.horizontal(|ui| {
+                if ui.add(theme::danger_button(button)).clicked() || enter {
+                    answer = Some(true);
+                }
+                if ui.add(theme::secondary_button("Cancel")).clicked() || escape {
+                    answer = Some(false);
+                }
             });
+            answer
+        });
 
         match (answer, self.confirm.take()) {
             (Some(true), Some(Confirm::CloseTab(id))) => {
@@ -468,34 +431,218 @@ impl OxtermApp {
     }
 }
 
-/// The tab's text (with activity markers) and its hover text.
-fn tab_label(tab: &Tab) -> (RichText, String) {
-    match &tab.content {
-        TabContent::Launcher(_) => (RichText::new("Sessions"), "Session manager".into()),
-        TabContent::Terminal(term) => {
-            let full = term.short_title();
-            let mut text: String = full.chars().take(MAX_TAB_LABEL).collect();
-            if text.len() < full.len() {
-                text.push('…');
+const TAB_HEIGHT: f32 = 32.0;
+const TAB_MIN_WIDTH: f32 = 120.0;
+const TAB_MAX_WIDTH: f32 = 220.0;
+
+/// How a tab presents itself.
+struct TabLook {
+    text: String,
+    tooltip: String,
+    marker: Marker,
+}
+
+enum Marker {
+    /// The session manager: the Oxterm mark.
+    Logo,
+    Dot {
+        color: Color32,
+        hollow: bool,
+    },
+}
+
+fn tab_look(tab: &Tab) -> TabLook {
+    let TabContent::Terminal(term) = &tab.content else {
+        return TabLook {
+            text: "Sessions".into(),
+            tooltip: "Session manager".into(),
+            marker: Marker::Logo,
+        };
+    };
+    // A saved session's name tells tabs apart better than the title the
+    // server sets, which is often the same everywhere ("user@host: ~").
+    let full = term
+        .session
+        .params
+        .name
+        .clone()
+        .unwrap_or_else(|| term.short_title());
+    let mut text: String = full.chars().take(MAX_TAB_LABEL).collect();
+    if text.chars().count() < full.chars().count() {
+        text.push('…');
+    }
+    let waiting_for_user = !term.prompts.is_empty();
+    let (color, hollow, status) = match &term.state {
+        _ if waiting_for_user => (theme::AMBER, false, "Waiting for your answer".to_string()),
+        State::Connected if term.unseen_output => (theme::BLUE, false, "New output".into()),
+        State::Connected => (theme::GREEN, false, "Connected".into()),
+        State::Connecting(status) => (theme::AMBER, true, status.clone()),
+        State::Waiting { reason, .. } => {
+            (theme::AMBER, true, format!("{reason} Reconnecting soon."))
+        }
+        State::Closed(reason) => (theme::TEXT_FAINT, true, reason.clone()),
+    };
+    let remote = term.short_title();
+    let heading = if remote == full {
+        full
+    } else {
+        format!("{full}\n{remote}")
+    };
+    TabLook {
+        text,
+        tooltip: format!("{heading}\n{status}"),
+        marker: Marker::Dot { color, hollow },
+    }
+}
+
+/// One tab. Returns what the user did with it, if anything.
+fn tab_widget(
+    ui: &mut egui::Ui,
+    tab: &Tab,
+    index: usize,
+    active: bool,
+    closable: bool,
+) -> Option<TabAction> {
+    let look = tab_look(tab);
+    let font = egui::FontId::proportional(13.0);
+    let text_color = if active {
+        theme::TEXT_STRONG
+    } else {
+        theme::TEXT_DIM
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(look.text.clone(), font, text_color);
+    let width = (galley.size().x + 64.0).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, TAB_HEIGHT), egui::Sense::click());
+    let response = response.on_hover_text(&look.tooltip);
+    // Clicking a tab must not leave keyboard focus on it, or Space/Enter
+    // typed into the terminal would "click" it again.
+    response.surrender_focus();
+
+    let painter = ui.painter_at(rect);
+    let top = egui::CornerRadius {
+        nw: 8,
+        ne: 8,
+        sw: 0,
+        se: 0,
+    };
+    if active {
+        painter.rect_filled(rect, top, theme::BG);
+        // A thin accent line along the top marks the current tab.
+        let line = egui::Rect::from_min_size(
+            rect.min + egui::vec2(10.0, 0.0),
+            egui::vec2(rect.width() - 20.0, 2.0),
+        );
+        painter.rect_filled(line, 1.0, theme::ACCENT);
+    } else if response.hovered() {
+        painter.rect_filled(
+            rect.shrink2(egui::vec2(0.0, 2.0))
+                .translate(egui::vec2(0.0, 2.0)),
+            top,
+            theme::SURFACE,
+        );
+    }
+
+    let mid = rect.center().y + 1.0;
+    let marker_center = egui::pos2(rect.left() + 18.0, mid);
+    match look.marker {
+        Marker::Logo => {
+            let r = egui::Rect::from_center_size(marker_center, egui::vec2(14.0, 14.0));
+            theme::logo(&painter, r);
+        }
+        Marker::Dot { color, hollow } => theme::dot(&painter, marker_center, color, hollow),
+    }
+
+    // Text, faded out before the close button if it's too long.
+    let text_left = rect.left() + 32.0;
+    let text_right = rect.right() - if closable { 30.0 } else { 12.0 };
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(text_left, rect.top()),
+        egui::pos2(text_right, rect.bottom()),
+    );
+    ui.painter_at(text_rect).galley(
+        egui::pos2(text_left, mid - galley.size().y / 2.0),
+        galley,
+        text_color,
+    );
+
+    let mut action = None;
+    if closable {
+        let close_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 16.0, mid),
+            egui::vec2(18.0, 18.0),
+        );
+        let close = ui
+            .interact(close_rect, response.id.with("close"), egui::Sense::click())
+            .on_hover_text("Close tab (Ctrl+Shift+W)");
+        close.surrender_focus();
+        if active || response.hovered() || close.hovered() {
+            if close.hovered() {
+                painter.rect_filled(close_rect, 4.0, theme::HOVER);
             }
-            let rich = if !term.prompts.is_empty() {
-                RichText::new(format!("! {text}")).color(WARNING)
-            } else if term.unseen_output {
-                RichText::new(format!("● {text}")).color(ACTIVITY)
-            } else if !term.is_live() {
-                RichText::new(text).weak()
+            let color = if close.hovered() {
+                theme::TEXT_STRONG
             } else {
-                RichText::new(text)
+                theme::TEXT_DIM
             };
-            let tooltip = match &term.state {
-                State::Closed(reason) => format!("{full}\n{reason}"),
-                State::Waiting { reason, .. } => format!("{full}\n{reason} Reconnecting soon."),
-                _ if !term.prompts.is_empty() => format!("{full}\nWaiting for your answer"),
-                _ => full,
-            };
-            (rich, tooltip)
+            theme::cross(&painter, close_rect.center(), 7.0, color);
+        }
+        if close.clicked() {
+            action = Some(TabAction::Close(index));
         }
     }
+
+    if action.is_none() && response.clicked() {
+        action = Some(TabAction::Select(index));
+    }
+    if response.middle_clicked() && closable {
+        action = Some(TabAction::Close(index));
+    }
+    response.context_menu(|ui| {
+        if let TabContent::Terminal(term) = &tab.content {
+            if ui.button("Duplicate").clicked() {
+                action = Some(TabAction::Duplicate(index));
+            }
+            let closed = !term.is_live();
+            if ui
+                .add_enabled(closed, egui::Button::new("Reconnect"))
+                .clicked()
+            {
+                action = Some(TabAction::Reconnect(index));
+            }
+            ui.separator();
+        }
+        if ui
+            .add_enabled(closable, egui::Button::new("Close"))
+            .clicked()
+        {
+            action = Some(TabAction::Close(index));
+        }
+    });
+    action
+}
+
+/// The "+" at the end of the tab strip.
+fn new_tab_button(ui: &mut egui::Ui) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(28.0, TAB_HEIGHT), egui::Sense::click());
+    let response = response.on_hover_text("New tab (Ctrl+Shift+T)");
+    response.surrender_focus();
+    let center = rect.center() + egui::vec2(0.0, 1.0);
+    let color = if response.hovered() {
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(center, egui::vec2(24.0, 24.0)),
+            6.0,
+            theme::SURFACE,
+        );
+        theme::TEXT_STRONG
+    } else {
+        theme::TEXT_DIM
+    };
+    theme::plus(ui.painter(), center, 10.0, color);
+    response.clicked()
 }
 
 impl eframe::App for OxtermApp {
@@ -746,28 +893,69 @@ impl TerminalScreen {
         let mut stop = false;
         let mut new_font_size = None;
         if !matches!(self.state, State::Connected) {
-            egui::Panel::bottom("status").show(ui, |ui| {
-                ui.horizontal(|ui| match &self.state {
-                    State::Connecting(status) => {
-                        ui.spinner();
-                        ui.label(status);
-                    }
-                    State::Waiting { reason, at } => {
-                        let secs = at.saturating_duration_since(Instant::now()).as_secs_f32();
-                        ui.label(format!("{reason} Reconnecting in {:.0} s…", secs.ceil()));
-                        reconnect = ui.button("Reconnect now").clicked();
-                        stop = ui.button("Stop").clicked();
-                    }
-                    State::Closed(reason) => {
-                        ui.label(reason);
-                        reconnect = ui.button("Reconnect").clicked();
-                        if ui.button("New connection").clicked() {
-                            exit = Some(TerminalExit::NewConnection);
+            let bar = egui::Frame::new()
+                .fill(theme::SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .inner_margin(egui::Margin::symmetric(14, 7));
+            egui::Panel::bottom("status")
+                .frame(bar)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (color, hollow) = match &self.state {
+                            State::Closed(_) => (theme::TEXT_FAINT, true),
+                            _ => (theme::AMBER, false),
+                        };
+                        match &self.state {
+                            State::Connecting(_) => {
+                                ui.add(egui::Spinner::new().size(14.0).color(theme::AMBER));
+                            }
+                            _ => {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                theme::dot(ui.painter(), rect.center(), color, hollow);
+                            }
                         }
-                    }
-                    State::Connected => {}
+                        let text = match &self.state {
+                            State::Connecting(status) => status.clone(),
+                            State::Waiting { reason, at } => {
+                                let secs =
+                                    at.saturating_duration_since(Instant::now()).as_secs_f32();
+                                format!("{reason} Reconnecting in {:.0} s…", secs.ceil())
+                            }
+                            State::Closed(reason) => reason.clone(),
+                            State::Connected => String::new(),
+                        };
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            match &self.state {
+                                State::Waiting { .. } => {
+                                    stop = ui.add(theme::secondary_button("Stop")).clicked();
+                                    reconnect =
+                                        ui.add(theme::primary_button("Reconnect now")).clicked();
+                                }
+                                State::Closed(_) => {
+                                    if ui.add(theme::secondary_button("New connection")).clicked() {
+                                        exit = Some(TerminalExit::NewConnection);
+                                    }
+                                    reconnect =
+                                        ui.add(theme::primary_button("Reconnect")).clicked();
+                                }
+                                _ => {}
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(text).color(theme::TEXT))
+                                            .truncate(),
+                                    );
+                                },
+                            );
+                        });
+                    });
                 });
-            });
         }
 
         let window_focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
@@ -902,60 +1090,75 @@ impl TerminalScreen {
         let kind = prompt.request.kind;
         let mut answer: Option<Option<String>> = None;
 
-        egui::Window::new(&prompt.request.title)
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.set_max_width(520.0);
-                let warning = kind == PromptKind::Alert;
-                let text = RichText::new(&prompt.request.message).monospace();
-                if warning {
-                    ui.label(text.color(Color32::from_rgb(0xff, 0xd8, 0x66)));
+        let tone = if kind == PromptKind::Alert {
+            theme::AMBER
+        } else {
+            theme::ACCENT
+        };
+        let title = prompt.request.title.clone();
+        theme::modal(ctx, "prompt", &title, tone, |ui| {
+            // The server's or SSH layer's text, shown like terminal output:
+            // fingerprints and host names line up.
+            let text = RichText::new(&prompt.request.message).monospace().color(
+                if kind == PromptKind::Alert {
+                    theme::AMBER
                 } else {
+                    theme::TEXT
+                },
+            );
+            egui::Frame::new()
+                .fill(theme::BG)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.label(text);
-                }
-                ui.add_space(8.0);
-
-                if let PromptKind::Ask { secret } = kind {
-                    let field = ui.add(
-                        egui::TextEdit::singleline(&mut prompt.input)
-                            .password(secret)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if !prompt.focused_once {
-                        field.request_focus();
-                        prompt.focused_once = true;
-                    }
-                    ui.add_space(8.0);
-                }
-
-                let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                let escape = ui.input(|i| i.key_pressed(Key::Escape));
-                ui.horizontal(|ui| match kind {
-                    PromptKind::Confirm => {
-                        if ui.button("Accept and connect").clicked() {
-                            answer = Some(Some(String::new()));
-                        }
-                        if ui.button("Cancel").clicked() || escape {
-                            answer = Some(None);
-                        }
-                    }
-                    PromptKind::Alert => {
-                        if ui.button("OK").clicked() || enter || escape {
-                            answer = Some(None);
-                        }
-                    }
-                    PromptKind::Ask { .. } => {
-                        if ui.button("OK").clicked() || enter {
-                            answer = Some(Some(std::mem::take(&mut prompt.input)));
-                        }
-                        if ui.button("Cancel").clicked() || escape {
-                            answer = Some(None);
-                        }
-                    }
                 });
+            ui.add_space(12.0);
+
+            if let PromptKind::Ask { secret } = kind {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut prompt.input)
+                        .password(secret)
+                        .margin(egui::Margin::symmetric(10, 7))
+                        .desired_width(f32::INFINITY),
+                );
+                if !prompt.focused_once {
+                    field.request_focus();
+                    prompt.focused_once = true;
+                }
+                ui.add_space(12.0);
+            }
+
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            let escape = ui.input(|i| i.key_pressed(Key::Escape));
+            ui.horizontal(|ui| match kind {
+                PromptKind::Confirm => {
+                    if ui
+                        .add(theme::primary_button("Accept and connect"))
+                        .clicked()
+                    {
+                        answer = Some(Some(String::new()));
+                    }
+                    if ui.add(theme::secondary_button("Cancel")).clicked() || escape {
+                        answer = Some(None);
+                    }
+                }
+                PromptKind::Alert => {
+                    if ui.add(theme::primary_button("OK")).clicked() || enter || escape {
+                        answer = Some(None);
+                    }
+                }
+                PromptKind::Ask { .. } => {
+                    if ui.add(theme::primary_button("OK")).clicked() || enter {
+                        answer = Some(Some(std::mem::take(&mut prompt.input)));
+                    }
+                    if ui.add(theme::secondary_button("Cancel")).clicked() || escape {
+                        answer = Some(None);
+                    }
+                }
             });
+        });
 
         if let Some(answer) = answer
             && let Some(prompt) = self.prompts.pop_front()

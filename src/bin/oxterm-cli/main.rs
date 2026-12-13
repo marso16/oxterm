@@ -164,9 +164,14 @@ async fn run() -> Result<u32> {
     let prompter: SharedPrompter = Arc::new(ConsolePrompter);
 
     let mut session = ssh::connect(&t.host, t.port, prompter.clone()).await?;
+    let user = if t.user.is_empty() {
+        ssh::ask_login_name(&prompter, &t.host).await?
+    } else {
+        t.user
+    };
     ssh::authenticate(
         &mut session,
-        &t.user,
+        &user,
         &t.host,
         t.identity.as_deref(),
         &prompter,

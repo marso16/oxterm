@@ -10,7 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::known_hosts::learn_known_hosts;
-use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{
+    self, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
+};
 use russh::{MethodKind, MethodSet};
 
 use crate::prompt::Prompter;
@@ -117,6 +119,20 @@ async fn ask(
     Ok(tokio::task::spawn_blocking(move || p.ask(&title, &prompt, secret)).await?)
 }
 
+/// Ask for the user name when none was saved, like PuTTY's "login as:".
+pub async fn ask_login_name(prompter: &SharedPrompter, host: &str) -> Result<String> {
+    loop {
+        let prompt = format!("login as (on {host}):");
+        let Some(user) = ask(prompter, "Login", prompt, false).await? else {
+            bail!("login cancelled");
+        };
+        let user = user.trim();
+        if !user.is_empty() {
+            return Ok(user.to_string());
+        }
+    }
+}
+
 /// Try the authentication methods in the same order as OpenSSH:
 /// public key, then keyboard-interactive, then password.
 pub async fn authenticate(
@@ -202,27 +218,39 @@ async fn try_public_key(
     explicit: bool,
     prompter: &SharedPrompter,
 ) -> Result<Outcome> {
-    let key = match keys::load_secret_key(path, None) {
+    // A key the user named explicitly must load; default keys are optional.
+    let failed = |e: anyhow::Error| -> Result<Outcome> {
+        if explicit {
+            Err(e.context(format!("could not load key '{}'", path.display())))
+        } else {
+            Ok(Outcome::Failed(None))
+        }
+    };
+
+    let mut key = load_key_blocking(path, None).await?;
+    let mut attempt = 0;
+    while let Err(KeyError::NeedsPassphrase | KeyError::WrongPassphrase) = key {
+        if attempt == 3 {
+            return failed(anyhow!("wrong passphrase"));
+        }
+        let prompt = if attempt == 0 {
+            format!("Enter passphrase for key '{}':", path.display())
+        } else {
+            format!(
+                "Wrong passphrase. Enter passphrase for key '{}':",
+                path.display()
+            )
+        };
+        let Some(passphrase) = ask(prompter, "Key passphrase", prompt, true).await? else {
+            return Ok(Outcome::Failed(None));
+        };
+        key = load_key_blocking(path, Some(passphrase)).await?;
+        attempt += 1;
+    }
+    let key = match key {
         Ok(key) => key,
-        Err(keys::Error::KeyIsEncrypted) => {
-            let prompt = format!("Enter passphrase for key '{}':", path.display());
-            let Some(passphrase) = ask(prompter, "Key passphrase", prompt, true).await? else {
-                return Ok(Outcome::Failed(None));
-            };
-            match keys::load_secret_key(path, Some(&passphrase)) {
-                Ok(key) => key,
-                Err(e) if explicit => {
-                    return Err(e)
-                        .with_context(|| format!("could not decrypt key '{}'", path.display()));
-                }
-                Err(_) => return Ok(Outcome::Failed(None)),
-            }
-        }
-        // A key the user named explicitly must load; default keys are optional.
-        Err(e) if explicit => {
-            return Err(e).with_context(|| format!("could not load key '{}'", path.display()));
-        }
-        Err(_) => return Ok(Outcome::Failed(None)),
+        Err(KeyError::Other(e)) => return failed(e),
+        Err(_) => unreachable!("passphrase errors are handled above"),
     };
 
     // For RSA keys, use the strongest signature hash the server supports.
@@ -278,5 +306,56 @@ async fn try_keyboard_interactive(
                     .await?;
             }
         }
+    }
+}
+
+/// [`load_key`] on a blocking thread: decrypting a key runs a deliberately
+/// slow key-derivation function (bcrypt or Argon2), which must not stall the
+/// async runtime.
+async fn load_key_blocking(
+    path: &Path,
+    passphrase: Option<String>,
+) -> Result<Result<PrivateKey, KeyError>> {
+    let path = path.to_path_buf();
+    Ok(tokio::task::spawn_blocking(move || load_key(&path, passphrase.as_deref())).await?)
+}
+
+/// Why a private key couldn't be loaded.
+#[derive(Debug)]
+pub enum KeyError {
+    NeedsPassphrase,
+    WrongPassphrase,
+    Other(anyhow::Error),
+}
+
+/// Load a private key in OpenSSH/PEM format or PuTTY's `.ppk` format
+/// (versions 2 and 3, encrypted or not).
+pub fn load_key(path: &Path, passphrase: Option<&str>) -> Result<PrivateKey, KeyError> {
+    let text = std::fs::read_to_string(path).map_err(|e| KeyError::Other(e.into()))?;
+    if text.starts_with("PuTTY-User-Key-File-") {
+        // The header says whether the file is encrypted: "Encryption: none"
+        // or e.g. "Encryption: aes256-cbc".
+        let encrypted = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Encryption:"))
+            .is_some_and(|v| v.trim() != "none");
+        if encrypted && passphrase.is_none() {
+            return Err(KeyError::NeedsPassphrase);
+        }
+        return PrivateKey::from_ppk(&text, passphrase.map(str::to_owned)).map_err(|e| {
+            if encrypted {
+                // With a passphrase, a failure is almost always a wrong one
+                // (the file's MAC doesn't match).
+                KeyError::WrongPassphrase
+            } else {
+                KeyError::Other(anyhow!("invalid PuTTY key file: {e}"))
+            }
+        });
+    }
+    match keys::decode_secret_key(&text, passphrase) {
+        Ok(key) => Ok(key),
+        Err(keys::Error::KeyIsEncrypted) if passphrase.is_none() => Err(KeyError::NeedsPassphrase),
+        Err(_) if passphrase.is_some() => Err(KeyError::WrongPassphrase),
+        Err(e) => Err(KeyError::Other(e.into())),
     }
 }

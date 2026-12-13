@@ -33,6 +33,7 @@ impl ConnectParams {
     pub fn label(&self) -> String {
         match &self.name {
             Some(name) => name.clone(),
+            None if self.user.is_empty() => self.host.clone(),
             None => format!("{}@{}", self.user, self.host),
         }
     }
@@ -169,13 +170,15 @@ async fn run(
     )));
     let mut session = ssh::connect(&params.host, params.port, prompter.clone()).await?;
 
-    ui.send(FromServer::Status(format!(
-        "Authenticating as {}…",
-        params.user
-    )));
+    let user = if params.user.is_empty() {
+        ssh::ask_login_name(&prompter, &params.host).await?
+    } else {
+        params.user.clone()
+    };
+    ui.send(FromServer::Status(format!("Authenticating as {user}…")));
     ssh::authenticate(
         &mut session,
-        &params.user,
+        &user,
         &params.host,
         params.identity.as_deref(),
         &prompter,

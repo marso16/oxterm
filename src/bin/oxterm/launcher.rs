@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Color32, Key, RichText};
 use oxterm::config::{ConfigStore, SavedSession, Settings};
 
+use crate::import::{ImportDialog, ImportOutcome};
 use crate::session::ConnectParams;
 
 const ERROR: Color32 = Color32::from_rgb(0xff, 0x6b, 0x5e);
@@ -77,10 +78,8 @@ impl Form {
         if host.is_empty() {
             return Err("Enter a host name.".into());
         }
+        // An empty user is asked for when connecting ("login as:").
         let user = self.user.trim();
-        if user.is_empty() {
-            return Err("Enter a user name.".into());
-        }
         let name = self.name.trim();
         Ok(ConnectParams {
             host: host.to_string(),
@@ -114,6 +113,7 @@ pub struct Launcher {
     message: Option<(bool, String)>,
     confirm_delete: bool,
     focus_host: bool,
+    import: Option<ImportDialog>,
 }
 
 impl Launcher {
@@ -125,6 +125,7 @@ impl Launcher {
             message: error.map(|e| (true, e)),
             confirm_delete: false,
             focus_host: true,
+            import: None,
         }
     }
 
@@ -202,6 +203,17 @@ impl Launcher {
             });
         });
 
+        if let Some(dialog) = self.import.as_mut() {
+            match dialog.show(ui.ctx(), store) {
+                ImportOutcome::Open => {}
+                ImportOutcome::Cancelled => self.import = None,
+                ImportOutcome::Imported(msg) => {
+                    self.import = None;
+                    self.message = Some((false, msg));
+                }
+            }
+        }
+
         (connect, settings_changed)
     }
 
@@ -217,6 +229,13 @@ impl Launcher {
                     .clicked()
                 {
                     self.new_session();
+                }
+                if ui
+                    .button("Import")
+                    .on_hover_text("Import sessions from PuTTY")
+                    .clicked()
+                {
+                    self.import = Some(ImportDialog::new(store));
                 }
             });
         });
@@ -308,15 +327,31 @@ impl Launcher {
                 field(ui, &mut self.form.port, "22", 80.0);
                 ui.end_row();
                 ui.label("User");
-                field(ui, &mut self.form.user, "ubuntu", 300.0);
-                ui.end_row();
-                ui.label("Private key");
                 field(
                     ui,
-                    &mut self.form.identity,
-                    "optional; default: ~/.ssh/id_*",
+                    &mut self.form.user,
+                    "optional; asked when connecting",
                     300.0,
                 );
+                ui.end_row();
+                ui.label("Private key");
+                ui.horizontal(|ui| {
+                    field(
+                        ui,
+                        &mut self.form.identity,
+                        "optional; default: ~/.ssh/id_*",
+                        300.0,
+                    );
+                    if ui.button("Browse…").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title("Choose a private key")
+                            .add_filter("Private keys", &["ppk", "pem", "key"])
+                            .add_filter("All files", &["*"])
+                            .pick_file()
+                    {
+                        self.form.identity = path.display().to_string();
+                    }
+                });
                 ui.end_row();
 
                 ui.label("");

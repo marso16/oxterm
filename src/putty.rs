@@ -1,0 +1,401 @@
+//! Import saved sessions from PuTTY.
+//!
+//! PuTTY stores sessions in the Windows registry under
+//! `HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\<name>`, with the
+//! name %-escaped (see PuTTY's `windows/utils/escape_registry_key.c`).
+//! Sessions can be read from the registry directly (Windows only) or from a
+//! `.reg` file exported with `regedit`, e.g. to move them from another PC.
+
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
+
+use crate::config::{Config, SavedSession};
+
+/// The registry path PuTTY uses (`PUTTY_REG_POS` + `\Sessions`).
+pub const SESSIONS_KEY: &str = r"Software\SimonTatham\PuTTY\Sessions";
+/// PuTTY's template for new sessions; not a real session.
+const DEFAULT_SETTINGS: &str = "Default Settings";
+
+/// One PuTTY session, with just the fields Oxterm uses.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PuttySession {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// PuTTY's protocol name: "ssh", "telnet", "serial", "raw", ...
+    pub protocol: String,
+    pub key_file: Option<PathBuf>,
+}
+
+impl PuttySession {
+    /// Oxterm only speaks SSH.
+    pub fn is_ssh(&self) -> bool {
+        self.protocol == "ssh"
+    }
+
+    /// Build from raw registry values. `get_str`/`get_u32` look up a value
+    /// by name. Returns `None` for entries that aren't usable sessions.
+    fn from_values(
+        raw_name: &str,
+        get_str: impl Fn(&str) -> Option<String>,
+        get_u32: impl Fn(&str) -> Option<u32>,
+    ) -> Option<Self> {
+        let name = unescape_name(raw_name);
+        if name == DEFAULT_SETTINGS {
+            return None;
+        }
+        // PuTTY accepts "user@host" in the host field; a separate user
+        // name wins if both are set.
+        let host_field = get_str("HostName").unwrap_or_default();
+        let (user_in_host, host) = match host_field.trim().rsplit_once('@') {
+            Some((u, h)) => (u.to_string(), h.to_string()),
+            None => (String::new(), host_field.trim().to_string()),
+        };
+        let user = get_str("UserName")
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or(user_in_host);
+        // A missing protocol means PuTTY's default, SSH.
+        let protocol = get_str("Protocol")
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty() && p != "default")
+            .unwrap_or_else(|| "ssh".to_string());
+        let port = get_u32("PortNumber")
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p != 0)
+            .unwrap_or(22);
+        let key_file = get_str("PublicKeyFile")
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .map(PathBuf::from);
+        Some(Self {
+            name,
+            host,
+            port,
+            user,
+            protocol,
+            key_file,
+        })
+    }
+
+    /// Why this session can't be imported, if it can't.
+    pub fn problem(&self) -> Option<String> {
+        if !self.is_ssh() {
+            return Some(format!("{} sessions aren't supported", self.protocol));
+        }
+        if self.host.is_empty() {
+            return Some("no host name".into());
+        }
+        None
+    }
+
+    /// Convert to an Oxterm session in `folder`, choosing a name that
+    /// doesn't clash with `config` or with names in `taken`.
+    pub fn to_saved(&self, folder: &str, config: &Config, taken: &[String]) -> SavedSession {
+        let free =
+            |n: &str| config.find(n).is_none() && !taken.iter().any(|t| t.eq_ignore_ascii_case(n));
+        let mut name = self.name.clone();
+        let mut n = 2;
+        while !free(&name) {
+            name = format!("{} ({n})", self.name);
+            n += 1;
+        }
+        SavedSession {
+            name,
+            folder: folder.to_string(),
+            host: self.host.clone(),
+            port: self.port,
+            user: self.user.clone(),
+            identity: self.key_file.clone(),
+        }
+    }
+}
+
+/// Undo PuTTY's %-escaping of session names (`My%20server` -> `My server`).
+pub fn unescape_name(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = raw.get(i + 1..i + 3)
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Sort for display: case-insensitively by name.
+fn sorted(mut sessions: Vec<PuttySession>) -> Vec<PuttySession> {
+    sessions.sort_by_key(|s| s.name.to_lowercase());
+    sessions
+}
+
+// ---------------------------------------------------------------- .reg files
+
+/// Parse a `.reg` file exported by `regedit` (UTF-16 with BOM, or the older
+/// 8-bit `REGEDIT4` format) and return the PuTTY sessions in it.
+pub fn parse_reg_file(bytes: &[u8]) -> Result<Vec<PuttySession>> {
+    let text = decode_reg_text(bytes);
+    let first = text.lines().next().unwrap_or("").trim();
+    if !(first.starts_with("Windows Registry Editor") || first.starts_with("REGEDIT4")) {
+        bail!("this is not a registry export (.reg) file");
+    }
+
+    let prefix = format!(r"[HKEY_CURRENT_USER\{SESSIONS_KEY}\").to_ascii_lowercase();
+    let mut sessions = Vec::new();
+    // (raw session name, values) of the section being read.
+    let mut current: Option<(String, Vec<(String, RegValue)>)> = None;
+    let mut finish = |current: Option<(String, Vec<(String, RegValue)>)>| {
+        if let Some((raw, values)) = current {
+            let find = |key: &str| {
+                values
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v)
+            };
+            let session = PuttySession::from_values(
+                &raw,
+                |k| match find(k) {
+                    Some(RegValue::Str(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                |k| match find(k) {
+                    Some(RegValue::Dword(d)) => Some(*d),
+                    _ => None,
+                },
+            );
+            sessions.extend(session);
+        }
+    };
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            finish(current.take());
+            // Only direct children of ...\Sessions are sessions.
+            if line.to_ascii_lowercase().starts_with(&prefix) && line.ends_with(']') {
+                let raw = &line[prefix.len()..line.len() - 1];
+                if !raw.is_empty() && !raw.contains('\\') {
+                    current = Some((raw.to_string(), Vec::new()));
+                }
+            }
+        } else if let Some((_, values)) = current.as_mut()
+            && let Some(kv) = parse_value_line(line)
+        {
+            values.push(kv);
+        }
+    }
+    finish(current.take());
+    Ok(sorted(sessions))
+}
+
+#[derive(Debug)]
+enum RegValue {
+    Str(String),
+    Dword(u32),
+}
+
+fn decode_reg_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Parse `"Name"="value"` or `"Name"=dword:0000abcd`. Other value types
+/// (hex, multi-string, ...) aren't needed and are skipped.
+fn parse_value_line(line: &str) -> Option<(String, RegValue)> {
+    let (name, rest) = parse_quoted(line)?;
+    let rest = rest.strip_prefix('=')?;
+    if let Some(hex) = rest.strip_prefix("dword:") {
+        return Some((
+            name,
+            RegValue::Dword(u32::from_str_radix(hex.trim(), 16).ok()?),
+        ));
+    }
+    let (value, _) = parse_quoted(rest)?;
+    Some((name, RegValue::Str(value)))
+}
+
+/// Read a `"..."` string with `\\` and `\"` escapes; return it and the rest.
+fn parse_quoted(s: &str) -> Option<(String, &str)> {
+    let mut chars = s.strip_prefix('"')?.char_indices();
+    let mut out = String::new();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => out.push(chars.next()?.1),
+            '"' => return Some((out, &s[i + 2..])),
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+// ----------------------------------------------------------------- registry
+
+/// Read PuTTY's sessions from this PC's registry.
+#[cfg(windows)]
+pub fn read_registry() -> Result<Vec<PuttySession>> {
+    use anyhow::Context;
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let root = match RegKey::predef(HKEY_CURRENT_USER).open_subkey(SESSIONS_KEY) {
+        Ok(key) => key,
+        // PuTTY never saved a session on this PC.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("could not open PuTTY's registry key"),
+    };
+    let mut sessions = Vec::new();
+    for raw in root.enum_keys().filter_map(|k| k.ok()) {
+        let Ok(key) = root.open_subkey(&raw) else {
+            continue;
+        };
+        sessions.extend(PuttySession::from_values(
+            &raw,
+            |name| key.get_value::<String, _>(name).ok(),
+            |name| key.get_value::<u32, _>(name).ok(),
+        ));
+    }
+    Ok(sorted(sessions))
+}
+
+/// Reading the registry only works on Windows.
+#[cfg(not(windows))]
+pub fn read_registry() -> Result<Vec<PuttySession>> {
+    bail!("PuTTY's registry can only be read on Windows; import a .reg file instead")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `.reg` export as regedit writes it: UTF-16LE with a BOM, CRLF.
+    fn utf16_reg(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.replace('\n', "\r\n").encode_utf16() {
+            bytes.extend(unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    const EXPORT: &str = r#"Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions]
+
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\Default%20Settings]
+"HostName"=""
+"PortNumber"=dword:00000016
+
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\Web%20server]
+"Present"=dword:00000001
+"HostName"="web.example.com"
+"PortNumber"=dword:00000016
+"UserName"="deploy"
+"Protocol"="ssh"
+"PublicKeyFile"="C:\\Users\\me\\.ssh\\web key.ppk"
+"TerminalModes"="CS7=A,CS8=A"
+
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\pi]
+"HostName"="pi@192.168.1.20"
+"PortNumber"=dword:000008ae
+
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\old%20switch]
+"HostName"="10.0.0.2"
+"Protocol"="telnet"
+"PortNumber"=dword:00000017
+
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Jumplist]
+"Recent sessions"="pi"
+"#;
+
+    #[test]
+    fn parses_regedit_export() {
+        let sessions = parse_reg_file(&utf16_reg(EXPORT)).unwrap();
+        let names: Vec<_> = sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["old switch", "pi", "Web server"],
+            "sorted, defaults skipped"
+        );
+
+        let web = &sessions[2];
+        assert_eq!(web.host, "web.example.com");
+        assert_eq!(web.port, 22);
+        assert_eq!(web.user, "deploy");
+        assert_eq!(
+            web.key_file.as_deref(),
+            Some(std::path::Path::new(r"C:\Users\me\.ssh\web key.ppk"))
+        );
+        assert!(web.problem().is_none());
+
+        // "user@host" in HostName, no protocol (= SSH), port 2222.
+        let pi = &sessions[1];
+        assert_eq!(
+            (pi.user.as_str(), pi.host.as_str(), pi.port),
+            ("pi", "192.168.1.20", 2222)
+        );
+        assert!(pi.is_ssh());
+
+        let telnet = &sessions[0];
+        assert!(telnet.problem().unwrap().contains("telnet"));
+    }
+
+    #[test]
+    fn accepts_utf8_regedit4_files() {
+        let text = "REGEDIT4\n\n[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\box]\n\"HostName\"=\"box.lan\"\n";
+        let sessions = parse_reg_file(text.as_bytes()).unwrap();
+        assert_eq!(sessions[0].host, "box.lan");
+        assert_eq!(sessions[0].user, "", "no user: asked when connecting");
+    }
+
+    #[test]
+    fn rejects_other_files() {
+        assert!(parse_reg_file(b"[[session]]\nname = \"x\"").is_err());
+    }
+
+    #[test]
+    fn unescapes_names_like_putty() {
+        assert_eq!(unescape_name("My%20server"), "My server");
+        assert_eq!(unescape_name("a%5Cb%2A%3F%25"), r"a\b*?%");
+        assert_eq!(unescape_name("%2Ehidden"), ".hidden");
+        assert_eq!(unescape_name("caf%C3%A9"), "café");
+        assert_eq!(unescape_name("50%"), "50%", "a stray % is kept");
+    }
+
+    #[test]
+    fn imported_names_never_clash() {
+        let s = PuttySession {
+            name: "Web".into(),
+            host: "h".into(),
+            port: 22,
+            user: String::new(),
+            protocol: "ssh".into(),
+            key_file: None,
+        };
+        let mut config = Config::default();
+        assert_eq!(s.to_saved("PuTTY", &config, &[]).name, "Web");
+        config
+            .upsert(None, s.to_saved("PuTTY", &config, &[]))
+            .unwrap();
+        assert_eq!(s.to_saved("PuTTY", &config, &[]).name, "Web (2)");
+        let taken = vec!["web (2)".to_string()];
+        assert_eq!(s.to_saved("PuTTY", &config, &taken).name, "Web (3)");
+    }
+}

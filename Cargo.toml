@@ -10,6 +10,7 @@ arboard = "3"
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
 eframe = "0.38"
+rfd = "0.18"
 rpassword = "7.5.5"
 # The `ring` crypto backend replaces the default `aws-lc-rs`, which needs the
 # NASM assembler to build for Windows. All other default features are kept.
@@ -30,6 +31,9 @@ russh = { version = "0.66.1", default-features = false, features = [
     "hash-sha1",
 ] }
 serde = { version = "1.0.230", features = ["derive"] }
+# Only to turn on PuTTY .ppk key support in the ssh-key copy russh uses;
+# the version must stay identical to russh's (see `cargo tree -i ssh-key`).
+ssh-key = { version = "=0.7.0-rc.13", default-features = false, features = ["ppk"] }
 tokio = { version = "1.54.2", features = ["full"] }
 toml = "1.2.3"
 
@@ -38,3 +42,11 @@ strip = true
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[target."cfg(windows)".dependencies]
+winreg = "0.56"
+
+# Optimise dependencies even in debug builds: key decryption (Argon2, bcrypt)
+# and rendering are otherwise many times slower while developing.
+[profile.dev.package."*"]
+opt-level = 2

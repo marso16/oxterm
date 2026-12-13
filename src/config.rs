@@ -89,6 +89,8 @@ pub struct SavedSession {
     pub host: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Empty means "ask when connecting", like PuTTY's "login as:" prompt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<PathBuf>,
@@ -110,8 +112,8 @@ impl SavedSession {
         if self.host.chars().any(char::is_whitespace) {
             return Err("The host name can't contain spaces.".into());
         }
-        if self.user.trim().is_empty() {
-            return Err("Enter a user name.".into());
+        if self.user.chars().any(char::is_whitespace) {
+            return Err("The user name can't contain spaces.".into());
         }
         if self.port == 0 {
             return Err("Port 0 is not valid.".into());
@@ -407,9 +409,14 @@ mod tests {
         s.host = "bad host".into();
         assert!(c.upsert(None, s).is_err());
         let mut s = session("x");
-        s.user = " ".into();
+        s.user = "two words".into();
         assert!(c.upsert(None, s).is_err());
         assert!(c.sessions.is_empty());
+
+        // An empty user is allowed: it is asked for when connecting.
+        let mut s = session("x");
+        s.user = String::new();
+        c.upsert(None, s).unwrap();
     }
 
     #[test]

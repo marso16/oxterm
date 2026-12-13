@@ -7,5 +7,26 @@ edition = "2024"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
-russh = "0.66.1"
+rpassword = "7.5.5"
+# The `ring` crypto backend replaces the default `aws-lc-rs`, which needs the
+# NASM assembler to build for Windows. All other default features are kept.
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 tokio = { version = "1.54.2", features = ["full"] }
+
+[profile.release]
+strip = true

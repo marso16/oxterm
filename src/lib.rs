@@ -2,6 +2,7 @@
 //! console client (`oxterm-cli`).
 
 pub mod config;
+pub mod icon;
 pub mod input;
 pub mod links;
 pub mod prompt;

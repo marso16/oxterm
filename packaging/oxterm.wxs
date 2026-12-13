@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Oxterm's Windows installer. Build it with packaging/build-msi.sh, which uses
+  wixl from msitools and fills in Version and BinDir. It runs wixl in a
+  staging directory holding License.rtf and oxterm.ico.
+
+  It installs for the current user only, so it needs no administrator rights:
+  into %LOCALAPPDATA%\Programs\Oxterm, with a Start menu shortcut, an entry in
+  "Installed apps", and oxterm-cli on the user's PATH.
+
+  Never change the UpgradeCode: it is how Windows knows that a newer
+  installer replaces an older Oxterm.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Oxterm" Language="1033" Version="$(var.Version)"
+           Manufacturer="Oxterm" UpgradeCode="339E689F-0EB7-440F-9ADE-D21EA37CB2EC">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
+             Manufacturer="Oxterm"
+             Description="Oxterm $(var.Version)"
+             Comments="SSH client with its own terminal window" />
+    <!-- A newer installer replaces the installed Oxterm; the same version
+         reinstalls over itself rather than adding a second copy. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Oxterm is already installed." />
+    <Media Id="1" Cabinet="oxterm.cab" EmbedCab="yes" />
+
+    <!-- For the shortcut and "Installed apps". The MSI stores a copy of the
+         whole file, so this must be the small .ico, not the program. -->
+    <Icon Id="oxterm.ico" SourceFile="oxterm.ico" />
+    <Property Id="ARPPRODUCTICON" Value="oxterm.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/marso16/oxterm" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserPrograms" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="Oxterm" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <!-- Per-user components keep their key path in HKCU. -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="Gui" Guid="AD400BFE-74D1-4FA0-B83A-0B54460D512F">
+        <File Id="OxtermExe" Name="oxterm.exe" Source="$(var.BinDir)/oxterm.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Oxterm\Installer" Name="Gui"
+                       Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallDir" On="uninstall" />
+      </Component>
+      <Component Id="Cli" Guid="CD0F3968-2BA3-4D8C-B32F-1F165B160FAD">
+        <File Id="OxtermCliExe" Name="oxterm-cli.exe" Source="$(var.BinDir)/oxterm-cli.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Oxterm\Installer" Name="Cli"
+                       Type="integer" Value="1" KeyPath="yes" />
+        <!-- So `oxterm-cli user@host` works in any new terminal. The "-" in
+             the name (wixl ignores Permanent) removes it again on uninstall. -->
+        <Environment Id="UserPath" Name="-PATH" Value="[INSTALLDIR]" Part="last"
+                     Action="set" System="no" Permanent="no" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="ProgramMenuFolder">
+      <Component Id="StartMenu" Guid="44EC4C44-8A28-40E7-9576-FE38576168E3">
+        <Shortcut Id="OxtermShortcut" Name="Oxterm"
+                  Description="SSH client with its own terminal window"
+                  Target="[INSTALLDIR]oxterm.exe" WorkingDirectory="INSTALLDIR"
+                  Icon="oxterm.ico" />
+        <RegistryValue Root="HKCU" Key="Software\Oxterm\Installer" Name="StartMenu"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="Main" Title="Oxterm" Level="1">
+      <ComponentRef Id="Gui" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+
+    <!-- Welcome page with the licence, then install. The licence is read from
+         License.rtf in the directory wixl runs in. -->
+    <UIRef Id="WixUI_Minimal" />
+  </Product>
+</Wix>

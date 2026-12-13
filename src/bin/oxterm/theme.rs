@@ -331,48 +331,10 @@ pub fn modal<R>(
 
 /// The window and taskbar icon: the logo, rasterised at start-up.
 pub fn icon() -> IconData {
-    const N: usize = 64;
-    let mut rgba = vec![0u8; N * N * 4];
-    let size = N as f32;
-    // Signed distance to the rounded square, negative inside.
-    let rounded = |x: f32, y: f32| {
-        let (half, r) = (size / 2.0 - 1.0, size * 0.24);
-        let qx = (x - size / 2.0).abs() - (half - r);
-        let qy = (y - size / 2.0).abs() - (half - r);
-        let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-        outside + qx.max(qy).min(0.0) - r
-    };
-    let segment = |p: (f32, f32), a: (f32, f32), b: (f32, f32)| {
-        let (a, b) = ((a.0 * size, a.1 * size), (b.0 * size, b.1 * size));
-        let (abx, aby) = (b.0 - a.0, b.1 - a.1);
-        let t = (((p.0 - a.0) * abx + (p.1 - a.1) * aby) / (abx * abx + aby * aby)).clamp(0.0, 1.0);
-        ((p.0 - a.0 - t * abx).powi(2) + (p.1 - a.1 - t * aby).powi(2)).sqrt()
-    };
-    let half_width = size * 0.055;
-    for y in 0..N {
-        for x in 0..N {
-            let p = (x as f32 + 0.5, y as f32 + 0.5);
-            let shape = (0.5 - rounded(p.0, p.1)).clamp(0.0, 1.0);
-            let glyph = [
-                ((0.26, 0.30), (0.46, 0.50)),
-                ((0.46, 0.50), (0.26, 0.70)),
-                ((0.54, 0.70), (0.76, 0.70)),
-            ]
-            .iter()
-            .map(|&(a, b)| segment(p, a, b))
-            .fold(f32::MAX, f32::min);
-            let ink = (half_width + 0.5 - glyph).clamp(0.0, 1.0);
-            let mix = |a: u8, b: u8| (a as f32 * (1.0 - ink) + b as f32 * ink).round() as u8;
-            let i = (y * N + x) * 4;
-            rgba[i] = mix(ACCENT.r(), CHROME.r());
-            rgba[i + 1] = mix(ACCENT.g(), CHROME.g());
-            rgba[i + 2] = mix(ACCENT.b(), CHROME.b());
-            rgba[i + 3] = (shape * 255.0).round() as u8;
-        }
-    }
+    const SIZE: usize = 64;
     IconData {
-        rgba,
-        width: N as u32,
-        height: N as u32,
+        rgba: oxterm::icon::rgba(SIZE),
+        width: SIZE as u32,
+        height: SIZE as u32,
     }
 }

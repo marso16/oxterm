@@ -1,0 +1,66 @@
+# Builds Oxterm's Windows installer and portable zip.
+#
+# - Push a tag like v0.2.0 (matching the version in Cargo.toml) to publish
+#   them as a GitHub release.
+# - Or run it by hand from the Actions tab to just build them; the files are
+#   then attached to the run as an artifact.
+#
+# It runs in Ubuntu 26.04 for its wixl 0.106 (msitools), which has the
+# installer's welcome and licence pages; older wixl versions don't.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential python3 \
+            gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 wixl
+
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked --lib
+
+      - name: Build the installer and zip
+        run: packaging/build-msi.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oxterm-windows
+          path: target/dist/*
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Oxterm ${{ github.ref_name }}
+          files: target/dist/*
+          generate_release_notes: true

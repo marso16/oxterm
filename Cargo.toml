@@ -29,7 +29,12 @@ russh = { version = "0.66.1", default-features = false, features = [
     "key-encryption",
     "hash-sha1",
 ] }
+serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.54.2", features = ["full"] }
+toml = "1.2.3"
 
 [profile.release]
 strip = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

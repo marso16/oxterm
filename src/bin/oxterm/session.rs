@@ -24,11 +24,17 @@ pub struct ConnectParams {
     pub port: u16,
     pub user: String,
     pub identity: Option<PathBuf>,
+    /// The saved session's name, if it came from one.
+    pub name: Option<String>,
 }
 
 impl ConnectParams {
+    /// For titles and messages: the saved name, else `user@host`.
     pub fn label(&self) -> String {
-        format!("{}@{}", self.user, self.host)
+        match &self.name {
+            Some(name) => name.clone(),
+            None => format!("{}@{}", self.user, self.host),
+        }
     }
 }
 

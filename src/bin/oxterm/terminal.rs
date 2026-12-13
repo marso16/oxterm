@@ -15,9 +15,9 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, Event, FontId, Modifiers, PointerButton, Pos2, Rect, Sense,
     Stroke, StrokeKind, Vec2,
 };
+use oxterm::config::Settings;
 use oxterm::input::{self, Key, Mods};
 
-const FONT_SIZE: f32 = 14.0;
 /// Space between the window edge and the character grid.
 const PADDING: f32 = 4.0;
 
@@ -29,6 +29,8 @@ pub enum Action {
     Resize { cols: u16, rows: u16 },
     /// The remote program set the window title.
     Title(Option<String>),
+    /// The user zoomed with Ctrl+= / Ctrl+- / Ctrl+0; the app saves it.
+    FontSize(f32),
 }
 
 /// Forwards emulator events (title changes, query replies, ...) to the view.
@@ -47,19 +49,20 @@ pub struct TerminalView {
     cols: usize,
     rows: usize,
     cell: Vec2,
+    font_size: f32,
     /// Fractional wheel movement carried over between frames.
     scroll_accum: f32,
 }
 
 impl TerminalView {
-    pub fn new() -> Self {
+    pub fn new(settings: &Settings) -> Self {
         let (tx, events) = std_mpsc::channel();
         let (cols, rows) = (80, 24);
-        let term = Term::new(
-            term::Config::default(),
-            &TermSize::new(cols, rows),
-            Listener(tx),
-        );
+        let config = term::Config {
+            scrolling_history: settings.scrollback_lines,
+            ..Default::default()
+        };
+        let term = Term::new(config, &TermSize::new(cols, rows), Listener(tx));
         Self {
             term,
             parser: Processor::new(),
@@ -67,6 +70,7 @@ impl TerminalView {
             cols,
             rows,
             cell: Vec2::new(8.0, 16.0),
+            font_size: settings.font_size,
             scroll_accum: 0.0,
         }
     }
@@ -90,7 +94,7 @@ impl TerminalView {
     /// should do next.
     pub fn show(&mut self, ui: &mut egui::Ui, focused: bool) -> Vec<Action> {
         let mut actions = Vec::new();
-        let font = FontId::monospace(FONT_SIZE);
+        let font = FontId::monospace(self.font_size);
         self.cell = ui.fonts_mut(|f| Vec2::new(f.glyph_width(&font, 'M'), f.row_height(&font)));
 
         let rect = ui.available_rect_before_wrap();
@@ -134,6 +138,23 @@ impl TerminalView {
         let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
         for event in events {
             let bytes = match event {
+                // Font zoom: Ctrl+= / Ctrl++ bigger, Ctrl+- smaller, Ctrl+0 reset.
+                Event::Key {
+                    key:
+                        key @ (egui::Key::Equals | egui::Key::Plus | egui::Key::Minus | egui::Key::Num0),
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl && !modifiers.alt => {
+                    let size = match key {
+                        egui::Key::Minus => self.font_size - 1.0,
+                        egui::Key::Num0 => Settings::DEFAULT_FONT_SIZE,
+                        _ => self.font_size + 1.0,
+                    };
+                    self.font_size = size.clamp(Settings::MIN_FONT_SIZE, Settings::MAX_FONT_SIZE);
+                    actions.push(Action::FontSize(self.font_size));
+                    continue;
+                }
                 // Terminal shortcuts, checked before normal key handling.
                 Event::Key {
                     key: egui::Key::C,

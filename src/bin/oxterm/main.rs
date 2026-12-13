@@ -1,12 +1,14 @@
 //! Oxterm: an SSH client with its own terminal window.
 //!
-//! `oxterm` opens a connection form; `oxterm [-p port] [-i key] user@host`
-//! connects straight away.
+//! - `oxterm` opens the session manager.
+//! - `oxterm -s "Web server"` opens a saved session.
+//! - `oxterm [-p port] [-i key] user@host` connects straight away.
 
 // Don't open a console window next to the GUI on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod launcher;
 mod session;
 mod terminal;
 
@@ -14,6 +16,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use eframe::egui;
+use oxterm::config::ConfigStore;
 
 use session::ConnectParams;
 
@@ -24,8 +27,13 @@ use session::ConnectParams;
     about = "SSH client with its own terminal window"
 )]
 struct Cli {
-    /// Destination: `host` or `user@host`. Without it, a connection form opens.
+    /// Destination: `host` or `user@host`. Without it, the session manager opens.
+    #[arg(conflicts_with = "session")]
     destination: Option<String>,
+
+    /// Open a saved session by name
+    #[arg(short, long)]
+    session: Option<String>,
 
     /// Port to connect to
     #[arg(short, long, default_value_t = 22)]
@@ -41,9 +49,15 @@ struct Cli {
 }
 
 /// Turn the command line into connection parameters. A GUI program has no
-/// console to print errors to, so they're shown in the connection form.
-fn start_params() -> Result<Option<ConnectParams>, String> {
+/// console to print errors to, so they're shown in the session manager.
+fn start_params(store: &ConfigStore) -> Result<Option<ConnectParams>, String> {
     let cli = Cli::try_parse().map_err(|e| e.to_string())?;
+    if let Some(name) = cli.session {
+        return match store.config().find(&name) {
+            Some(saved) => Ok(Some(ConnectParams::from(saved))),
+            None => Err(format!("No saved session named '{name}'.")),
+        };
+    }
     let Some(dest) = cli.destination else {
         return Ok(None);
     };
@@ -66,17 +80,20 @@ fn start_params() -> Result<Option<ConnectParams>, String> {
         port: cli.port,
         user,
         identity: cli.identity,
+        name: None,
     }))
 }
 
 fn main() -> eframe::Result {
     let runtime = tokio::runtime::Runtime::new().expect("failed to start the async runtime");
-    let start = start_params();
+    let store = ConfigStore::load_default();
+    let start = start_params(&store);
+    let settings = &store.config().settings;
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Oxterm")
-            .with_inner_size([760.0, 470.0])
+            .with_inner_size([settings.window_width, settings.window_height])
             .with_min_inner_size([320.0, 200.0]),
         // Let Ctrl+C/V/X reach the terminal as control characters instead of
         // being turned into copy/paste/cut. See terminal.rs for shortcuts.
@@ -87,6 +104,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Oxterm",
         options,
-        Box::new(move |cc| Ok(Box::new(app::OxtermApp::new(cc, handle, start)))),
+        Box::new(move |cc| Ok(Box::new(app::OxtermApp::new(cc, handle, store, start)))),
     )
 }

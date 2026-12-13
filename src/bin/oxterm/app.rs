@@ -1,50 +1,103 @@
-//! The application: a connection form, then a terminal window with login
+//! The application: the session manager, then a terminal window with login
 //! dialogs and a status bar.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, Key, RichText, ViewportCommand};
+use oxterm::config::{ConfigStore, Settings};
 
+use crate::launcher::Launcher;
 use crate::session::{ConnectParams, FromServer, PromptKind, PromptRequest, Session, ToServer};
 use crate::terminal::{Action, TerminalView};
 
 const APP_NAME: &str = "Oxterm";
+/// Settings are saved this long after the last change (zoom, resize, ...),
+/// so dragging a slider or a window edge doesn't rewrite the file constantly.
+const SAVE_DELAY: Duration = Duration::from_secs(1);
 
 pub struct OxtermApp {
     rt: tokio::runtime::Handle,
     screen: Screen,
+    store: ConfigStore,
+    /// Live settings; written to the store after `SAVE_DELAY`.
+    settings: Settings,
+    settings_changed_at: Option<Instant>,
     /// Last title sent to the window, to avoid re-sending it every frame.
     shown_title: String,
 }
 
 enum Screen {
-    Connect(ConnectForm),
+    Launcher(Box<Launcher>),
     Terminal(Box<TerminalScreen>),
 }
 
 impl OxtermApp {
-    /// Start with a session if the command line named a destination,
-    /// otherwise with the connection form (showing `error`, if any).
+    /// Start with a session if the command line named one, otherwise with
+    /// the session manager (showing `error`, if any).
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         rt: tokio::runtime::Handle,
+        store: ConfigStore,
         start: Result<Option<ConnectParams>, String>,
     ) -> Self {
+        // Ctrl+= / Ctrl+- zoom the terminal font, not the whole interface.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let settings = store.config().settings.clone();
         let screen = match start {
-            Ok(Some(params)) => {
-                Screen::Terminal(Box::new(TerminalScreen::start(params, &rt, &cc.egui_ctx)))
-            }
-            Ok(None) => Screen::Connect(ConnectForm::default()),
-            Err(error) => Screen::Connect(ConnectForm {
-                error: Some(error),
-                ..Default::default()
-            }),
+            Ok(Some(params)) => Screen::Terminal(Box::new(TerminalScreen::start(
+                params,
+                &rt,
+                &cc.egui_ctx,
+                &settings,
+            ))),
+            Ok(None) => Screen::Launcher(Box::new(Launcher::new(None))),
+            Err(error) => Screen::Launcher(Box::new(Launcher::new(Some(error)))),
         };
         Self {
             rt,
             screen,
+            store,
+            settings,
+            settings_changed_at: None,
             shown_title: String::new(),
+        }
+    }
+
+    fn settings_changed(&mut self) {
+        self.settings_changed_at = Some(Instant::now());
+    }
+
+    /// Write changed settings once they've been stable for `SAVE_DELAY`.
+    fn save_settings_if_due(&mut self, ctx: &egui::Context, force: bool) {
+        let Some(changed_at) = self.settings_changed_at else {
+            return;
+        };
+        let dragging = ctx.input(|i| i.pointer.any_down());
+        if !force && (changed_at.elapsed() < SAVE_DELAY || dragging) {
+            ctx.request_repaint_after(SAVE_DELAY);
+            return;
+        }
+        let settings = self.settings.clone();
+        // If saving fails (e.g. the file is broken), keep the live values;
+        // the session manager shows the file's error.
+        let _ = self.store.update(|c| {
+            c.settings = settings;
+            Ok(())
+        });
+        self.settings_changed_at = None;
+    }
+
+    /// Remember the window size for next time.
+    fn track_window_size(&mut self, ctx: &egui::Context) {
+        let size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+        if let Some(size) = size
+            && ((size.x - self.settings.window_width).abs() > 1.0
+                || (size.y - self.settings.window_height).abs() > 1.0)
+        {
+            self.settings.window_width = size.x;
+            self.settings.window_height = size.y;
+            self.settings_changed();
         }
     }
 
@@ -59,33 +112,59 @@ impl OxtermApp {
 impl eframe::App for OxtermApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.track_window_size(&ctx);
+
         let mut next = None;
+        let mut changed = false;
         let title = match &mut self.screen {
-            Screen::Connect(form) => {
+            Screen::Launcher(launcher) => {
                 enable_paste_in_text_fields(&ctx);
-                if let Some(params) = form.show(ui) {
+                let (connect, settings_changed) =
+                    launcher.show(ui, &mut self.store, &mut self.settings);
+                changed = settings_changed;
+                if let Some(params) = connect {
                     next = Some(Screen::Terminal(Box::new(TerminalScreen::start(
-                        params, &self.rt, &ctx,
+                        params,
+                        &self.rt,
+                        &ctx,
+                        &self.settings,
                     ))));
                 }
                 APP_NAME.to_string()
             }
             Screen::Terminal(term) => {
-                match term.show(ui, &self.rt) {
-                    Some(TerminalExit::NewConnection) => {
-                        next = Some(Screen::Connect(ConnectForm::from_params(
-                            &term.session.params,
-                        )));
-                    }
-                    None => {}
+                let (exit, font_size) = term.show(ui, &self.rt);
+                if let Some(size) = font_size {
+                    self.settings.font_size = size;
+                    changed = true;
+                }
+                if let Some(TerminalExit::NewConnection) = exit {
+                    next = Some(Screen::Launcher(Box::new(Launcher::from_params(
+                        &term.session.params,
+                        &self.store,
+                    ))));
                 }
                 term.title()
             }
         };
+        if changed {
+            self.settings_changed();
+        }
         if let Some(screen) = next {
             self.screen = screen;
         }
         self.set_title(&ctx, title);
+        self.save_settings_if_due(&ctx, false);
+    }
+
+    fn on_exit(&mut self) {
+        if self.settings_changed_at.is_some() {
+            let settings = self.settings.clone();
+            let _ = self.store.update(|c| {
+                c.settings = settings;
+                Ok(())
+            });
+        }
     }
 }
 
@@ -105,144 +184,6 @@ fn enable_paste_in_text_fields(ctx: &egui::Context) {
             .and_then(|mut c| c.get_text().ok())
     {
         ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
-    }
-}
-
-// ------------------------------------------------------------ connect form
-
-#[derive(Default)]
-struct ConnectForm {
-    host: String,
-    port: String,
-    user: String,
-    identity: String,
-    error: Option<String>,
-    focused_once: bool,
-}
-
-impl ConnectForm {
-    fn from_params(p: &ConnectParams) -> Self {
-        Self {
-            host: p.host.clone(),
-            port: p.port.to_string(),
-            user: p.user.clone(),
-            identity: p
-                .identity
-                .as_ref()
-                .map(|i| i.display().to_string())
-                .unwrap_or_default(),
-            ..Default::default()
-        }
-    }
-
-    fn show(&mut self, ui: &mut egui::Ui) -> Option<ConnectParams> {
-        let mut submit = false;
-        egui::CentralPanel::default().show(ui, |ui| {
-            // Everything stacks in one centred column.
-            ui.vertical_centered(|ui| {
-                ui.add_space(24.0);
-                ui.heading(RichText::new(APP_NAME).size(28.0).strong());
-                ui.label("SSH client");
-                ui.add_space(16.0);
-
-                // Centre the fixed-width box (vertical_centered only centres simple widgets).
-                const FORM_WIDTH: f32 = 400.0;
-                let pad = ((ui.available_width() - FORM_WIDTH) / 2.0).max(0.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(FORM_WIDTH);
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            egui::Grid::new("connect")
-                                .num_columns(2)
-                                .spacing([12.0, 8.0])
-                                .show(ui, |ui| {
-                                    ui.label("Host");
-                                    let host = ui.add(
-                                        egui::TextEdit::singleline(&mut self.host)
-                                            .hint_text("example.com or 192.0.2.10")
-                                            .desired_width(280.0),
-                                    );
-                                    if !self.focused_once {
-                                        host.request_focus();
-                                        self.focused_once = true;
-                                    }
-                                    ui.end_row();
-
-                                    ui.label("Port");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.port)
-                                            .hint_text("22")
-                                            .desired_width(80.0),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("User");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.user)
-                                            .hint_text("ubuntu")
-                                            .desired_width(280.0),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Private key");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.identity)
-                                            .hint_text("optional; default: ~/.ssh/id_*")
-                                            .desired_width(280.0),
-                                    );
-                                    ui.end_row();
-                                });
-                        });
-                    });
-                });
-
-                ui.add_space(12.0);
-                submit |= ui
-                    .add(egui::Button::new("Connect").min_size(egui::vec2(120.0, 28.0)))
-                    .clicked();
-                if let Some(error) = &self.error {
-                    ui.add_space(8.0);
-                    ui.colored_label(Color32::from_rgb(0xff, 0x6b, 0x5e), error);
-                }
-            });
-        });
-
-        submit |= ui.input(|i| i.key_pressed(Key::Enter));
-        if !submit {
-            return None;
-        }
-        match self.params() {
-            Ok(p) => Some(p),
-            Err(e) => {
-                self.error = Some(e);
-                None
-            }
-        }
-    }
-
-    fn params(&self) -> Result<ConnectParams, String> {
-        let host = self.host.trim();
-        if host.is_empty() {
-            return Err("Enter a host name.".into());
-        }
-        let port = match self.port.trim() {
-            "" => 22,
-            p => p
-                .parse()
-                .map_err(|_| format!("'{p}' is not a valid port."))?,
-        };
-        let user = self.user.trim();
-        if user.is_empty() {
-            return Err("Enter a user name.".into());
-        }
-        let identity = self.identity.trim().trim_matches('"');
-        Ok(ConnectParams {
-            host: host.to_string(),
-            port,
-            user: user.to_string(),
-            identity: (!identity.is_empty()).then(|| PathBuf::from(identity)),
-        })
     }
 }
 
@@ -273,8 +214,13 @@ struct ActivePrompt {
 }
 
 impl TerminalScreen {
-    fn start(params: ConnectParams, rt: &tokio::runtime::Handle, ctx: &egui::Context) -> Self {
-        let mut view = TerminalView::new();
+    fn start(
+        params: ConnectParams,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        settings: &Settings,
+    ) -> Self {
+        let mut view = TerminalView::new(settings);
         view.print_local(&format!("Connecting to {}…", params.label()));
         Self {
             view,
@@ -306,12 +252,19 @@ impl TerminalScreen {
         }
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, rt: &tokio::runtime::Handle) -> Option<TerminalExit> {
+    /// Returns how the user left the screen (if they did) and a new font size
+    /// if they zoomed.
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        rt: &tokio::runtime::Handle,
+    ) -> (Option<TerminalExit>, Option<f32>) {
         let ctx = ui.ctx().clone();
         self.poll_session();
 
         let mut exit = None;
         let mut reconnect = false;
+        let mut font_size = None;
         if !matches!(self.state, State::Connected) {
             egui::Panel::bottom("status").show(ui, |ui| {
                 ui.horizontal(|ui| match &self.state {
@@ -343,6 +296,7 @@ impl TerminalScreen {
                 Action::Send(_) => {}
                 Action::Resize { cols, rows } => self.session.send(ToServer::Resize { cols, rows }),
                 Action::Title(title) => self.remote_title = title,
+                Action::FontSize(size) => font_size = Some(size),
             }
         }
 
@@ -353,7 +307,7 @@ impl TerminalScreen {
         if reconnect {
             self.restart(rt, &ctx);
         }
-        exit
+        (exit, font_size)
     }
 
     fn poll_session(&mut self) {

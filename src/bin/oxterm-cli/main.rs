@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use oxterm::config::ConfigStore;
 use oxterm::prompt::Prompter;
 use oxterm::ssh::{self, SharedPrompter};
 
@@ -19,8 +20,13 @@ use oxterm::ssh::{self, SharedPrompter};
 #[derive(Parser, Debug)]
 #[command(name = "oxterm-cli", version, about)]
 pub struct Cli {
-    /// Destination: `host` or `user@host`
-    destination: String,
+    /// Destination: `host` or `user@host`. Not needed with `--session`.
+    #[arg(required_unless_present = "session")]
+    destination: Option<String>,
+
+    /// Use a saved session (from the Oxterm session manager) by name
+    #[arg(short, long)]
+    session: Option<String>,
 
     /// Port to connect to
     #[arg(short, long, default_value_t = 22)]
@@ -39,21 +45,57 @@ pub struct Cli {
     command: Vec<String>,
 }
 
+/// Where to connect, resolved from the command line or a saved session.
+struct Target {
+    user: String,
+    host: String,
+    port: u16,
+    identity: Option<PathBuf>,
+    command: Vec<String>,
+}
+
 impl Cli {
-    /// Split the destination into (user, host).
-    fn user_and_host(&self) -> Result<(String, String)> {
-        let (user_part, host) = match self.destination.rsplit_once('@') {
+    fn target(self) -> Result<Target> {
+        if let Some(name) = &self.session {
+            let store = ConfigStore::load_default();
+            if let Some(e) = store.load_error() {
+                bail!("{e}");
+            }
+            let saved = store
+                .config()
+                .find(name)
+                .with_context(|| format!("no saved session named '{name}'"))?;
+            // With --session there is no destination, so a first positional
+            // word belongs to the command.
+            let command = self.destination.into_iter().chain(self.command).collect();
+            return Ok(Target {
+                user: self.user.unwrap_or_else(|| saved.user.clone()),
+                host: saved.host.clone(),
+                port: saved.port,
+                identity: self.identity.or_else(|| saved.identity.clone()),
+                command,
+            });
+        }
+
+        let dest = self.destination.unwrap_or_default();
+        let (user_part, host) = match dest.rsplit_once('@') {
             Some((u, h)) => (Some(u.to_string()), h.to_string()),
-            None => (None, self.destination.clone()),
+            None => (None, dest.clone()),
         };
         if host.is_empty() {
-            bail!("no host given in destination '{}'", self.destination);
+            bail!("no host given in destination '{dest}'");
         }
-        let user = match self.user.clone().or(user_part) {
+        let user = match self.user.or(user_part) {
             Some(u) => u,
             None => local_user().context("no user name given; use user@host or -l <user>")?,
         };
-        Ok((user, host))
+        Ok(Target {
+            user,
+            host,
+            port: self.port,
+            identity: self.identity,
+            command: self.command,
+        })
     }
 }
 
@@ -118,21 +160,20 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<u32> {
-    let cli = Cli::parse();
-    let (user, host) = cli.user_and_host()?;
+    let t = Cli::parse().target()?;
     let prompter: SharedPrompter = Arc::new(ConsolePrompter);
 
-    let mut session = ssh::connect(&host, cli.port, prompter.clone()).await?;
+    let mut session = ssh::connect(&t.host, t.port, prompter.clone()).await?;
     ssh::authenticate(
         &mut session,
-        &user,
-        &host,
-        cli.identity.as_deref(),
+        &t.user,
+        &t.host,
+        t.identity.as_deref(),
         &prompter,
     )
     .await?;
 
-    let command = (!cli.command.is_empty()).then(|| cli.command.join(" "));
+    let command = (!t.command.is_empty()).then(|| t.command.join(" "));
     let code = shell::run(&session, command.as_deref()).await?;
 
     // The server may already have closed the connection; that's fine.

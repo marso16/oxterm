@@ -1,0 +1,222 @@
+//! The network side of a GUI session.
+//!
+//! An SSH session runs as a task on the tokio runtime and talks to the UI
+//! thread through two channels: [`ToServer`] carries keystrokes and resizes
+//! up, [`FromServer`] carries terminal output, status changes and questions
+//! for the user down. Every message sent to the UI also requests a repaint.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc as std_mpsc;
+
+use eframe::egui;
+
+use anyhow::Result;
+use oxterm::prompt::Prompter;
+use oxterm::ssh::{self, SharedPrompter};
+use russh::ChannelMsg;
+use tokio::sync::{mpsc, oneshot};
+
+/// Where to connect and how to log in.
+#[derive(Clone, Debug)]
+pub struct ConnectParams {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub identity: Option<PathBuf>,
+}
+
+impl ConnectParams {
+    pub fn label(&self) -> String {
+        format!("{}@{}", self.user, self.host)
+    }
+}
+
+/// UI -> network.
+pub enum ToServer {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
+/// Network -> UI.
+pub enum FromServer {
+    Status(String),
+    Connected,
+    Output(Vec<u8>),
+    Prompt(PromptRequest),
+    /// The session ended: `Ok(exit status)` or `Err(error message)`.
+    Closed(Result<Option<u32>, String>),
+}
+
+/// A question the UI must show; the answer goes back through `reply`.
+pub struct PromptRequest {
+    pub kind: PromptKind,
+    pub title: String,
+    pub message: String,
+    pub reply: oneshot::Sender<Option<String>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    /// Yes/No. Reply `Some(_)` means yes.
+    Confirm,
+    /// Message with an OK button.
+    Alert,
+    /// Text entry; `secret` hides the input.
+    Ask { secret: bool },
+}
+
+/// The UI's handle on a running session. Dropping it ends the session.
+pub struct Session {
+    pub params: ConnectParams,
+    to_server: mpsc::UnboundedSender<ToServer>,
+    from_server: std_mpsc::Receiver<FromServer>,
+}
+
+impl Session {
+    pub fn start(params: ConnectParams, rt: &tokio::runtime::Handle, ctx: egui::Context) -> Self {
+        let (to_server, server_rx) = mpsc::unbounded_channel();
+        let (ui_tx, from_server) = std_mpsc::channel();
+        let ui = UiSender { tx: ui_tx, ctx };
+        let task_params = params.clone();
+        rt.spawn(async move {
+            let result = run(task_params, ui.clone(), server_rx).await;
+            ui.send(FromServer::Closed(result.map_err(|e| format!("{e:#}"))));
+        });
+        Self {
+            params,
+            to_server,
+            from_server,
+        }
+    }
+
+    pub fn send(&self, msg: ToServer) {
+        // If the task has ended, the UI already got (or will get) `Closed`.
+        let _ = self.to_server.send(msg);
+    }
+
+    /// Messages that arrived since the last call. Never blocks.
+    pub fn poll(&self) -> Vec<FromServer> {
+        self.from_server.try_iter().collect()
+    }
+}
+
+/// Sends to the UI thread and wakes it up.
+#[derive(Clone)]
+struct UiSender {
+    tx: std_mpsc::Sender<FromServer>,
+    ctx: egui::Context,
+}
+
+impl UiSender {
+    fn send(&self, msg: FromServer) {
+        if self.tx.send(msg).is_ok() {
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+/// Shows the SSH layer's questions as dialogs and waits for the answer.
+struct GuiPrompter {
+    ui: UiSender,
+}
+
+impl GuiPrompter {
+    fn request(&self, kind: PromptKind, title: &str, message: &str) -> Option<String> {
+        let (reply, answer) = oneshot::channel();
+        self.ui.send(FromServer::Prompt(PromptRequest {
+            kind,
+            title: title.to_string(),
+            message: message.to_string(),
+            reply,
+        }));
+        // Called from a blocking thread, so waiting here is fine. If the
+        // window closes, the sender is dropped and this counts as "cancel".
+        answer.blocking_recv().ok().flatten()
+    }
+}
+
+impl Prompter for GuiPrompter {
+    fn confirm(&self, title: &str, message: &str) -> bool {
+        self.request(PromptKind::Confirm, title, message).is_some()
+    }
+
+    fn alert(&self, title: &str, message: &str) {
+        self.request(PromptKind::Alert, title, message);
+    }
+
+    fn ask(&self, title: &str, prompt: &str, secret: bool) -> Option<String> {
+        self.request(PromptKind::Ask { secret }, title, prompt)
+    }
+}
+
+async fn run(
+    params: ConnectParams,
+    ui: UiSender,
+    mut from_ui: mpsc::UnboundedReceiver<ToServer>,
+) -> Result<Option<u32>> {
+    let prompter: SharedPrompter = Arc::new(GuiPrompter { ui: ui.clone() });
+
+    ui.send(FromServer::Status(format!(
+        "Connecting to {}:{}…",
+        params.host, params.port
+    )));
+    let mut session = ssh::connect(&params.host, params.port, prompter.clone()).await?;
+
+    ui.send(FromServer::Status(format!(
+        "Authenticating as {}…",
+        params.user
+    )));
+    ssh::authenticate(
+        &mut session,
+        &params.user,
+        &params.host,
+        params.identity.as_deref(),
+        &prompter,
+    )
+    .await?;
+
+    // The UI reports its size as soon as it lays out; use the latest one.
+    // Keystrokes typed before the shell exists are dropped.
+    let (mut cols, mut rows) = (80u16, 24u16);
+    while let Ok(msg) = from_ui.try_recv() {
+        if let ToServer::Resize { cols: c, rows: r } = msg {
+            (cols, rows) = (c, r);
+        }
+    }
+
+    let mut channel = session.channel_open_session().await?;
+    channel
+        .request_pty(false, "xterm-256color", cols.into(), rows.into(), 0, 0, &[])
+        .await?;
+    channel.request_shell(true).await?;
+    ui.send(FromServer::Connected);
+
+    let mut exit_status = None;
+    loop {
+        tokio::select! {
+            msg = from_ui.recv() => match msg {
+                Some(ToServer::Input(bytes)) => channel.data_bytes(bytes).await?,
+                Some(ToServer::Resize { cols, rows }) => {
+                    channel.window_change(cols.into(), rows.into(), 0, 0).await?;
+                }
+                // The UI dropped its handle: the window or session was closed.
+                None => break,
+            },
+            msg = channel.wait() => match msg {
+                Some(ChannelMsg::Data { data }) => ui.send(FromServer::Output(data.to_vec())),
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    ui.send(FromServer::Output(data.to_vec()));
+                }
+                Some(ChannelMsg::ExitStatus { exit_status: code }) => exit_status = Some(code),
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            },
+        }
+    }
+
+    let _ = session
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+    Ok(exit_status)
+}

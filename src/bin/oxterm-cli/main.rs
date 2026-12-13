@@ -1,21 +1,23 @@
-//! Oxterm: an SSH client and terminal written in Rust.
+//! oxterm-cli: Oxterm's console client.
 //!
-//! Phase 1 is a command-line client: connect, verify the host key,
-//! authenticate, and run an interactive shell in the current terminal.
+//! Connects, verifies the host key, authenticates, and runs an interactive
+//! shell in the current terminal, like OpenSSH's `ssh`.
 
-mod input;
 mod shell;
-mod ssh;
 
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use oxterm::prompt::Prompter;
+use oxterm::ssh::{self, SharedPrompter};
 
 /// Connect to an SSH server and open an interactive shell.
 #[derive(Parser, Debug)]
-#[command(name = "oxterm", version, about)]
+#[command(name = "oxterm-cli", version, about)]
 pub struct Cli {
     /// Destination: `host` or `user@host`
     destination: String,
@@ -49,18 +51,59 @@ impl Cli {
         }
         let user = match self.user.clone().or(user_part) {
             Some(u) => u,
-            None => whoami_fallback().context("no user name given; use user@host or -l <user>")?,
+            None => local_user().context("no user name given; use user@host or -l <user>")?,
         };
         Ok((user, host))
     }
 }
 
 /// Use the local user name when none was given, like OpenSSH does.
-fn whoami_fallback() -> Option<String> {
+fn local_user() -> Option<String> {
     std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .ok()
         .filter(|u| !u.is_empty())
+}
+
+/// Answers the SSH layer's questions on the console.
+struct ConsolePrompter;
+
+impl Prompter for ConsolePrompter {
+    fn confirm(&self, _title: &str, message: &str) -> bool {
+        eprintln!("{message}");
+        loop {
+            eprint!("Type 'yes' or 'no': ");
+            let _ = io::stderr().flush();
+            let mut answer = String::new();
+            match io::stdin().lock().read_line(&mut answer) {
+                Ok(0) | Err(_) => return false, // stdin closed
+                Ok(_) => {}
+            }
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "yes" => return true,
+                "no" | "n" => return false,
+                _ => {}
+            }
+        }
+    }
+
+    fn alert(&self, _title: &str, message: &str) {
+        eprintln!("{message}");
+    }
+
+    fn ask(&self, _title: &str, prompt: &str, secret: bool) -> Option<String> {
+        let prompt = format!("{prompt} ");
+        if secret {
+            return rpassword::prompt_password(prompt).ok();
+        }
+        eprint!("{prompt}");
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        match io::stdin().lock().read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
+        }
+    }
 }
 
 #[tokio::main]
@@ -77,9 +120,17 @@ async fn main() -> ExitCode {
 async fn run() -> Result<u32> {
     let cli = Cli::parse();
     let (user, host) = cli.user_and_host()?;
+    let prompter: SharedPrompter = Arc::new(ConsolePrompter);
 
-    let mut session = ssh::connect(&host, cli.port).await?;
-    ssh::authenticate(&mut session, &user, &host, cli.identity.as_deref()).await?;
+    let mut session = ssh::connect(&host, cli.port, prompter.clone()).await?;
+    ssh::authenticate(
+        &mut session,
+        &user,
+        &host,
+        cli.identity.as_deref(),
+        &prompter,
+    )
+    .await?;
 
     let command = (!cli.command.is_empty()).then(|| cli.command.join(" "));
     let code = shell::run(&session, command.as_deref()).await?;

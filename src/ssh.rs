@@ -1,21 +1,28 @@
 //! Connecting, host-key verification and authentication.
+//!
+//! Every question for the user goes through a [`Prompter`], so the same code
+//! drives both the console client and the GUI.
 
-use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use russh::client::{self, Handle, KeyboardInteractiveAuthResponse};
+use anyhow::{Context, Result, anyhow, bail};
+use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::known_hosts::learn_known_hosts;
 use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{MethodKind, MethodSet};
+
+use crate::prompt::Prompter;
+
+pub type SharedPrompter = Arc<dyn Prompter>;
 
 /// Event handler for the SSH connection. Its main job is checking the
 /// server's host key against `~/.ssh/known_hosts`.
 pub struct Client {
     host: String,
     port: u16,
+    prompter: SharedPrompter,
 }
 
 impl client::Handler for Client {
@@ -26,64 +33,58 @@ impl client::Handler for Client {
         server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let key = server_key.public_key();
-        let (host, port) = (self.host.clone(), self.port);
-        // Prompting reads stdin, which blocks, so keep it off the async workers.
-        tokio::task::spawn_blocking(move || verify_host_key(&host, port, &key)).await?
+        let (host, port, prompter) = (self.host.clone(), self.port, self.prompter.clone());
+        // Prompting blocks until the user answers, so keep it off the async workers.
+        tokio::task::spawn_blocking(move || verify_host_key(&host, port, &key, &*prompter)).await?
     }
 }
 
 /// Trust on first use, like PuTTY and OpenSSH: a known matching key is
 /// accepted, an unknown key needs the user's approval, a changed key is refused.
-fn verify_host_key(host: &str, port: u16, key: &PublicKey) -> Result<bool> {
+fn verify_host_key(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    prompter: &dyn Prompter,
+) -> Result<bool> {
     let fingerprint = key.fingerprint(HashAlg::Sha256);
     match keys::check_known_hosts(host, port, key) {
         Ok(true) => Ok(true),
         Ok(false) => {
-            eprintln!("The authenticity of host '{host}' (port {port}) can't be established.");
-            eprintln!("{} key fingerprint is {fingerprint}.", key.algorithm());
-            if !confirm("Are you sure you want to continue connecting (yes/no)? ")? {
+            let message = format!(
+                "The authenticity of host '{host}' (port {port}) can't be established.\n\
+                 {} key fingerprint is:\n{fingerprint}\n\n\
+                 If you trust this host, it will be added to ~/.ssh/known_hosts.\n\
+                 Continue connecting?",
+                key.algorithm()
+            );
+            if !prompter.confirm("Unknown host key", &message) {
                 return Ok(false);
             }
             learn_known_hosts(host, port, key)
                 .context("could not save the host key to ~/.ssh/known_hosts")?;
-            eprintln!("Permanently added '{host}' to the list of known hosts.");
             Ok(true)
         }
         Err(keys::Error::KeyChanged { line }) => {
-            eprintln!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-            eprintln!("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @");
-            eprintln!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-            eprintln!("Someone could be intercepting this connection (man-in-the-middle),");
-            eprintln!("or the server's host key was legitimately replaced.");
-            eprintln!("The server now offers {} key {fingerprint}.", key.algorithm());
-            eprintln!("The saved key is on line {line} of ~/.ssh/known_hosts.");
-            eprintln!("Remove that line only if you have confirmed the change with the server's admin.");
+            let message = format!(
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n\n\
+                 Someone could be intercepting this connection (man-in-the-middle),\n\
+                 or the server's host key was legitimately replaced.\n\n\
+                 The server now offers {} key:\n{fingerprint}\n\n\
+                 The saved key is on line {line} of ~/.ssh/known_hosts.\n\
+                 Remove that line only if you have confirmed the change\n\
+                 with the server's administrator. The connection was refused.",
+                key.algorithm()
+            );
+            prompter.alert("Host key changed", &message);
             Ok(false)
         }
         Err(e) => Err(e).context("could not read ~/.ssh/known_hosts"),
     }
 }
 
-/// Ask a yes/no question on the terminal. Only an explicit "yes" counts.
-fn confirm(question: &str) -> Result<bool> {
-    let mut stderr = io::stderr();
-    loop {
-        write!(stderr, "{question}")?;
-        stderr.flush()?;
-        let mut answer = String::new();
-        if io::stdin().lock().read_line(&mut answer)? == 0 {
-            return Ok(false); // stdin closed
-        }
-        match answer.trim().to_ascii_lowercase().as_str() {
-            "yes" => return Ok(true),
-            "no" | "n" => return Ok(false),
-            _ => eprintln!("Please type 'yes' or 'no'."),
-        }
-    }
-}
-
 /// Open the TCP connection and do the SSH key exchange.
-pub async fn connect(host: &str, port: u16) -> Result<Handle<Client>> {
+pub async fn connect(host: &str, port: u16, prompter: SharedPrompter) -> Result<Handle<Client>> {
     let config = Arc::new(client::Config {
         // Send keep-alives so idle sessions survive NAT and firewalls.
         keepalive_interval: Some(Duration::from_secs(30)),
@@ -94,10 +95,26 @@ pub async fn connect(host: &str, port: u16) -> Result<Handle<Client>> {
     let handler = Client {
         host: host.to_string(),
         port,
+        prompter,
     };
     client::connect(config, (host, port), handler)
         .await
+        .map_err(|e| match e.downcast_ref::<russh::Error>() {
+            Some(russh::Error::UnknownKey) => anyhow!("the server's host key was not accepted"),
+            _ => e,
+        })
         .with_context(|| format!("could not connect to {host}:{port}"))
+}
+
+/// Ask the user something from async code without blocking the runtime.
+async fn ask(
+    prompter: &SharedPrompter,
+    title: &str,
+    prompt: String,
+    secret: bool,
+) -> Result<Option<String>> {
+    let (p, title) = (prompter.clone(), title.to_string());
+    Ok(tokio::task::spawn_blocking(move || p.ask(&title, &prompt, secret)).await?)
 }
 
 /// Try the authentication methods in the same order as OpenSSH:
@@ -107,11 +124,12 @@ pub async fn authenticate(
     user: &str,
     host: &str,
     identity: Option<&Path>,
+    prompter: &SharedPrompter,
 ) -> Result<()> {
     // Ask the server which methods it accepts.
     let mut methods = match session.authenticate_none(user).await? {
-        russh::client::AuthResult::Success => return Ok(()),
-        russh::client::AuthResult::Failure {
+        AuthResult::Success => return Ok(()),
+        AuthResult::Failure {
             remaining_methods, ..
         } => remaining_methods,
     };
@@ -122,7 +140,7 @@ pub async fn authenticate(
             None => default_identities(),
         };
         for path in candidates {
-            match try_public_key(session, user, &path, identity.is_some()).await? {
+            match try_public_key(session, user, &path, identity.is_some(), prompter).await? {
                 Outcome::Success => return Ok(()),
                 Outcome::Failed(Some(remaining)) => methods = remaining,
                 Outcome::Failed(None) => {}
@@ -131,18 +149,28 @@ pub async fn authenticate(
     }
 
     if methods.contains(&MethodKind::KeyboardInteractive)
-        && try_keyboard_interactive(session, user).await?
+        && try_keyboard_interactive(session, user, prompter).await?
     {
         return Ok(());
     }
 
     if methods.contains(&MethodKind::Password) {
-        for _ in 0..3 {
-            let password = rpassword::prompt_password(format!("{user}@{host}'s password: "))?;
-            if session.authenticate_password(user, password).await?.success() {
+        for attempt in 0..3 {
+            let prompt = if attempt == 0 {
+                format!("{user}@{host}'s password:")
+            } else {
+                format!("Access denied. {user}@{host}'s password:")
+            };
+            let Some(password) = ask(prompter, "Password", prompt, true).await? else {
+                bail!("authentication cancelled");
+            };
+            if session
+                .authenticate_password(user, password)
+                .await?
+                .success()
+            {
                 return Ok(());
             }
-            eprintln!("Access denied");
         }
     }
 
@@ -172,18 +200,22 @@ async fn try_public_key(
     user: &str,
     path: &Path,
     explicit: bool,
+    prompter: &SharedPrompter,
 ) -> Result<Outcome> {
     let key = match keys::load_secret_key(path, None) {
         Ok(key) => key,
         Err(keys::Error::KeyIsEncrypted) => {
-            let passphrase =
-                rpassword::prompt_password(format!("Enter passphrase for key '{}': ", path.display()))?;
+            let prompt = format!("Enter passphrase for key '{}':", path.display());
+            let Some(passphrase) = ask(prompter, "Key passphrase", prompt, true).await? else {
+                return Ok(Outcome::Failed(None));
+            };
             match keys::load_secret_key(path, Some(&passphrase)) {
                 Ok(key) => key,
-                Err(e) => {
-                    eprintln!("Could not decrypt key '{}': {e}", path.display());
-                    return Ok(Outcome::Failed(None));
+                Err(e) if explicit => {
+                    return Err(e)
+                        .with_context(|| format!("could not decrypt key '{}'", path.display()));
                 }
+                Err(_) => return Ok(Outcome::Failed(None)),
             }
         }
         // A key the user named explicitly must load; default keys are optional.
@@ -199,15 +231,19 @@ async fn try_public_key(
         .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
         .await?;
     Ok(match result {
-        russh::client::AuthResult::Success => Outcome::Success,
-        russh::client::AuthResult::Failure {
+        AuthResult::Success => Outcome::Success,
+        AuthResult::Failure {
             remaining_methods, ..
         } => Outcome::Failed(Some(remaining_methods)),
     })
 }
 
 /// Answer the server's prompts (passwords, one-time codes, etc.).
-async fn try_keyboard_interactive(session: &mut Handle<Client>, user: &str) -> Result<bool> {
+async fn try_keyboard_interactive(
+    session: &mut Handle<Client>,
+    user: &str,
+    prompter: &SharedPrompter,
+) -> Result<bool> {
     let mut response = session
         .authenticate_keyboard_interactive_start(user, None::<String>)
         .await?;
@@ -220,22 +256,20 @@ async fn try_keyboard_interactive(session: &mut Handle<Client>, user: &str) -> R
                 instructions,
                 prompts,
             } => {
-                if !name.is_empty() {
-                    eprintln!("{name}");
-                }
-                if !instructions.is_empty() {
-                    eprintln!("{instructions}");
-                }
+                let title = if name.is_empty() {
+                    "Authentication"
+                } else {
+                    &name
+                };
                 let mut answers = Vec::with_capacity(prompts.len());
                 for p in prompts {
-                    let answer = if p.echo {
-                        eprint!("{}", p.prompt);
-                        io::stderr().flush()?;
-                        let mut line = String::new();
-                        io::stdin().lock().read_line(&mut line)?;
-                        line.trim_end_matches(['\r', '\n']).to_string()
+                    let prompt = if instructions.is_empty() {
+                        p.prompt
                     } else {
-                        rpassword::prompt_password(&p.prompt)?
+                        format!("{instructions}\n{}", p.prompt)
+                    };
+                    let Some(answer) = ask(prompter, title, prompt, !p.echo).await? else {
+                        bail!("authentication cancelled");
                     };
                     answers.push(answer);
                 }

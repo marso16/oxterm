@@ -5,14 +5,14 @@ use std::io::{IsTerminal, Read, Write};
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use russh::ChannelMsg;
 use russh::client::Handle;
 use tokio::sync::mpsc;
 
-use crate::input::key_to_bytes;
-use crate::ssh::Client;
+use oxterm::input::{self, Key, Mods};
+use oxterm::ssh::Client;
 
 /// Local terminal events, forwarded from a blocking reader thread.
 enum Local {
@@ -122,12 +122,10 @@ fn spawn_key_reader() -> mpsc::Receiver<Local> {
             }
             let msg = match event::read() {
                 // Windows reports key releases too; only presses and repeats type.
-                Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => {
-                    match key_to_bytes(k) {
-                        Some(bytes) => Local::Bytes(bytes),
-                        None => continue,
-                    }
-                }
+                Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match key_to_bytes(k) {
+                    Some(bytes) => Local::Bytes(bytes),
+                    None => continue,
+                },
                 Ok(Event::Paste(text)) => Local::Bytes(text.into_bytes()),
                 Ok(Event::Resize(cols, rows)) => Local::Resize(cols, rows),
                 Ok(_) => continue,
@@ -159,4 +157,39 @@ fn spawn_pipe_reader() -> mpsc::Receiver<Local> {
         }
     });
     rx
+}
+
+/// Convert a crossterm key event and encode it. Application cursor mode
+/// isn't tracked here: the local terminal interprets the remote's escape
+/// codes, so normal-mode arrows are sent, as most programs accept both.
+fn key_to_bytes(k: KeyEvent) -> Option<Vec<u8>> {
+    let mut mods = Mods {
+        shift: k.modifiers.contains(KeyModifiers::SHIFT),
+        ctrl: k.modifiers.contains(KeyModifiers::CONTROL),
+        alt: k.modifiers.contains(KeyModifiers::ALT),
+    };
+    let key = match k.code {
+        KeyCode::Char(c) => Key::Char(c),
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::BackTab => {
+            mods.shift = true;
+            Key::Tab
+        }
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Esc => Key::Escape,
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::Insert => Key::Insert,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::F(n) => Key::F(n),
+        _ => return None,
+    };
+    input::encode(key, mods, false)
 }

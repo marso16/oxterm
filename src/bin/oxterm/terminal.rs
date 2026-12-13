@@ -1,0 +1,651 @@
+//! The terminal widget: emulation via `alacritty_terminal`, drawing and
+//! input handling via egui.
+
+use std::sync::mpsc as std_mpsc;
+
+use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
+use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::term::{self, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, Event, FontId, Modifiers, PointerButton, Pos2, Rect, Sense,
+    Stroke, StrokeKind, Vec2,
+};
+use oxterm::input::{self, Key, Mods};
+
+const FONT_SIZE: f32 = 14.0;
+/// Space between the window edge and the character grid.
+const PADDING: f32 = 4.0;
+
+/// Things the terminal wants the app to do.
+pub enum Action {
+    /// Bytes for the server: keystrokes, pastes, replies to terminal queries.
+    Send(Vec<u8>),
+    /// The grid size changed.
+    Resize { cols: u16, rows: u16 },
+    /// The remote program set the window title.
+    Title(Option<String>),
+}
+
+/// Forwards emulator events (title changes, query replies, ...) to the view.
+struct Listener(std_mpsc::Sender<TermEvent>);
+
+impl EventListener for Listener {
+    fn send_event(&self, event: TermEvent) {
+        let _ = self.0.send(event);
+    }
+}
+
+pub struct TerminalView {
+    term: Term<Listener>,
+    parser: Processor,
+    events: std_mpsc::Receiver<TermEvent>,
+    cols: usize,
+    rows: usize,
+    cell: Vec2,
+    /// Fractional wheel movement carried over between frames.
+    scroll_accum: f32,
+}
+
+impl TerminalView {
+    pub fn new() -> Self {
+        let (tx, events) = std_mpsc::channel();
+        let (cols, rows) = (80, 24);
+        let term = Term::new(
+            term::Config::default(),
+            &TermSize::new(cols, rows),
+            Listener(tx),
+        );
+        Self {
+            term,
+            parser: Processor::new(),
+            events,
+            cols,
+            rows,
+            cell: Vec2::new(8.0, 16.0),
+            scroll_accum: 0.0,
+        }
+    }
+
+    /// Feed output from the server into the emulator.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.term, bytes);
+    }
+
+    /// Print a local message (not from the server), e.g. "connection closed".
+    pub fn print_local(&mut self, text: &str) {
+        let text = text.replace('\n', "\r\n");
+        self.feed(format!("\r\n\x1b[1;33m{text}\x1b[0m\r\n").as_bytes());
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        (self.cols as u16, self.rows as u16)
+    }
+
+    /// Lay out, handle input (when `focused`) and draw. Returns what the app
+    /// should do next.
+    pub fn show(&mut self, ui: &mut egui::Ui, focused: bool) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let font = FontId::monospace(FONT_SIZE);
+        self.cell = ui.fonts_mut(|f| Vec2::new(f.glyph_width(&font, 'M'), f.row_height(&font)));
+
+        let rect = ui.available_rect_before_wrap();
+        let response = ui.interact(
+            rect,
+            ui.make_persistent_id("terminal"),
+            Sense::click_and_drag(),
+        );
+        let grid_origin = rect.min + Vec2::splat(PADDING);
+
+        // Fit the grid to the window.
+        let inner = rect.size() - Vec2::splat(2.0 * PADDING);
+        let cols = ((inner.x / self.cell.x).floor() as usize).max(term::MIN_COLUMNS);
+        let rows = ((inner.y / self.cell.y).floor() as usize).max(term::MIN_SCREEN_LINES);
+        if (cols, rows) != (self.cols, self.rows) {
+            (self.cols, self.rows) = (cols, rows);
+            self.term.resize(TermSize::new(cols, rows));
+            actions.push(Action::Resize {
+                cols: cols as u16,
+                rows: rows as u16,
+            });
+        }
+
+        if focused {
+            self.handle_keyboard(ui, &mut actions);
+        }
+        self.handle_mouse(ui, &response, grid_origin, &mut actions);
+        self.drain_events(&mut actions);
+
+        if response.hovered() {
+            ui.set_cursor_icon(CursorIcon::Text);
+        }
+        self.paint(ui, rect, grid_origin, &font, focused);
+        actions
+    }
+
+    // ---------------------------------------------------------------- input
+
+    fn handle_keyboard(&mut self, ui: &egui::Ui, actions: &mut Vec<Action>) {
+        let (events, current) = ui.input(|i| (i.events.clone(), i.modifiers));
+        let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
+        for event in events {
+            let bytes = match event {
+                // Terminal shortcuts, checked before normal key handling.
+                Event::Key {
+                    key: egui::Key::C,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl && modifiers.shift => {
+                    self.copy_selection(ui);
+                    None
+                }
+                Event::Key {
+                    key: egui::Key::V,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl && modifiers.shift => self.clipboard_paste(),
+                Event::Key {
+                    key: egui::Key::Insert,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.shift && !modifiers.ctrl => self.clipboard_paste(),
+                Event::Key {
+                    key: key @ (egui::Key::PageUp | egui::Key::PageDown),
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.shift && !self.term.mode().contains(TermMode::ALT_SCREEN) => {
+                    // Shift+PageUp/Down scroll back through history, like PuTTY.
+                    let page = if key == egui::Key::PageUp {
+                        Scroll::PageUp
+                    } else {
+                        Scroll::PageDown
+                    };
+                    self.term.scroll_display(page);
+                    continue;
+                }
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => key_event_bytes(key, modifiers, app_cursor),
+                // Typed text. While Alt (but not AltGr = Ctrl+Alt) is held,
+                // the key event above already sent ESC + key.
+                Event::Text(text) if !(current.alt && !current.ctrl) => Some(text.into_bytes()),
+                Event::Paste(text) => Some(self.paste_bytes(&text)),
+                _ => None,
+            };
+            if let Some(bytes) = bytes {
+                self.term.scroll_display(Scroll::Bottom);
+                actions.push(Action::Send(bytes));
+            }
+        }
+    }
+
+    fn handle_mouse(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        origin: Pos2,
+        actions: &mut Vec<Action>,
+    ) {
+        // Wheel: scroll history, or send arrow keys in full-screen programs
+        // (less, vim, ...) like other terminals do.
+        if response.hovered() {
+            let lines = ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                            egui::MouseWheelUnit::Line => delta.y,
+                            egui::MouseWheelUnit::Page => delta.y * self.rows as f32,
+                            egui::MouseWheelUnit::Point => delta.y / self.cell.y,
+                        }),
+                        _ => None,
+                    })
+                    .sum::<f32>()
+            });
+            self.scroll_accum += lines;
+            let whole = self.scroll_accum.trunc() as i32;
+            self.scroll_accum -= whole as f32;
+            if whole != 0 {
+                let mode = *self.term.mode();
+                if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL)
+                {
+                    let key = if whole > 0 { Key::Up } else { Key::Down };
+                    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+                    let one = input::encode(key, Mods::NONE, app_cursor).unwrap_or_default();
+                    actions.push(Action::Send(one.repeat(whole.unsigned_abs() as usize)));
+                } else if !mode.contains(TermMode::ALT_SCREEN) {
+                    self.term.scroll_display(Scroll::Delta(whole));
+                }
+            }
+        }
+
+        // Selection: drag to select, double-click for a word, triple-click
+        // for a line. Like PuTTY, selecting copies to the clipboard.
+        if let Some(pos) = response.interact_pointer_pos() {
+            let (point, side) = self.grid_point(pos, origin);
+            if response.triple_clicked() {
+                self.term.selection = Some(Selection::new(SelectionType::Lines, point, side));
+                self.copy_selection(ui);
+            } else if response.double_clicked() {
+                self.term.selection = Some(Selection::new(SelectionType::Semantic, point, side));
+                self.copy_selection(ui);
+            } else if response.drag_started_by(PointerButton::Primary) {
+                self.term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+            } else if response.dragged_by(PointerButton::Primary) {
+                if let Some(sel) = self.term.selection.as_mut() {
+                    sel.update(point, side);
+                }
+            } else if response.drag_stopped_by(PointerButton::Primary) {
+                self.copy_selection(ui);
+            } else if response.clicked_by(PointerButton::Primary) {
+                self.term.selection = None;
+            }
+        }
+
+        // Right-click pastes, like PuTTY.
+        if response.clicked_by(PointerButton::Secondary)
+            && let Some(bytes) = self.clipboard_paste()
+        {
+            self.term.scroll_display(Scroll::Bottom);
+            actions.push(Action::Send(bytes));
+        }
+    }
+
+    /// Map a screen position to a grid cell, accounting for scrollback.
+    fn grid_point(&self, pos: Pos2, origin: Pos2) -> (Point, Side) {
+        let rel = pos - origin;
+        let col_f = (rel.x / self.cell.x).max(0.0);
+        let col = (col_f as usize).min(self.cols - 1);
+        let row = ((rel.y / self.cell.y).max(0.0) as usize).min(self.rows - 1);
+        let side = if col_f.fract() < 0.5 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        let offset = self.term.grid().display_offset() as i32;
+        (Point::new(Line(row as i32 - offset), Column(col)), side)
+    }
+
+    fn copy_selection(&self, ui: &egui::Ui) {
+        if let Some(text) = self.term.selection_to_string().filter(|t| !t.is_empty()) {
+            ui.ctx().copy_text(text);
+        }
+    }
+
+    fn clipboard_paste(&self) -> Option<Vec<u8>> {
+        let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
+        (!text.is_empty()).then(|| self.paste_bytes(&text))
+    }
+
+    /// Prepare pasted text: newlines become Enter (CR), and when the remote
+    /// program asked for bracketed paste, wrap it so the program knows the
+    /// text was pasted rather than typed.
+    fn paste_bytes(&self, text: &str) -> Vec<u8> {
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
+            // Strip ESC so pasted text can't end the bracket early.
+            let clean: String = text.chars().filter(|&c| c != '\x1b').collect();
+            format!("\x1b[200~{clean}\x1b[201~").into_bytes()
+        } else {
+            text.into_bytes()
+        }
+    }
+
+    /// Handle requests the emulator made while processing output.
+    fn drain_events(&mut self, actions: &mut Vec<Action>) {
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                TermEvent::PtyWrite(text) => actions.push(Action::Send(text.into_bytes())),
+                TermEvent::Title(title) => actions.push(Action::Title(Some(title))),
+                TermEvent::ResetTitle => actions.push(Action::Title(None)),
+                TermEvent::ColorRequest(index, format) => {
+                    let rgb = self.resolve_rgb(index);
+                    actions.push(Action::Send(format(rgb).into_bytes()));
+                }
+                TermEvent::TextAreaSizeRequest(format) => {
+                    let size = WindowSize {
+                        num_lines: self.rows as u16,
+                        num_cols: self.cols as u16,
+                        cell_width: self.cell.x as u16,
+                        cell_height: self.cell.y as u16,
+                    };
+                    actions.push(Action::Send(format(size).into_bytes()));
+                }
+                // OSC 52 copy: allowed by default (alacritty's `OnlyCopy`);
+                // reading the clipboard from the server is never allowed.
+                TermEvent::ClipboardStore(_, _) | TermEvent::ClipboardLoad(_, _) => {}
+                _ => {}
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- drawing
+
+    fn paint(&self, ui: &egui::Ui, rect: Rect, origin: Pos2, font: &FontId, focused: bool) {
+        let painter = ui.painter_at(rect);
+        let default_bg = self.resolve(Color::Named(NamedColor::Background));
+        painter.rect_filled(rect, 0.0, default_bg);
+
+        let content = self.term.renderable_content();
+        let offset = content.display_offset as i32;
+        let cursor = content.cursor;
+        let cursor_line = cursor.point.line.0 + offset;
+        let selection = content.selection;
+
+        for indexed in content.display_iter {
+            let cell = indexed.cell;
+            let flags = cell.flags;
+            if flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let line = indexed.point.line.0 + offset;
+            let col = indexed.point.column.0;
+            let pos = origin + Vec2::new(col as f32 * self.cell.x, line as f32 * self.cell.y);
+            let width = if flags.contains(Flags::WIDE_CHAR) {
+                2.0
+            } else {
+                1.0
+            };
+            let cell_rect = Rect::from_min_size(pos, Vec2::new(self.cell.x * width, self.cell.y));
+
+            let mut fg = self.resolve_fg(cell.fg, flags);
+            let mut bg = self.resolve(cell.bg);
+            if flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if selection.is_some_and(|s| s.contains(indexed.point)) {
+                (fg, bg) = (
+                    default_bg,
+                    self.resolve(Color::Named(NamedColor::Foreground)),
+                );
+            }
+            let is_cursor = focused
+                && cursor.shape == CursorShape::Block
+                && line == cursor_line
+                && col == cursor.point.column.0;
+            if is_cursor {
+                (fg, bg) = (default_bg, self.resolve(Color::Named(NamedColor::Cursor)));
+            }
+
+            if bg != default_bg {
+                painter.rect_filled(cell_rect, 0.0, bg);
+            }
+            if flags.contains(Flags::HIDDEN) {
+                continue;
+            }
+            if cell.c != ' ' && cell.c != '\t' {
+                let mut text = cell.c.to_string();
+                if let Some(extra) = cell.zerowidth() {
+                    text.extend(extra);
+                }
+                painter.text(pos, Align2::LEFT_TOP, text, font.clone(), fg);
+            }
+            if flags.intersects(Flags::ALL_UNDERLINES) {
+                let y = cell_rect.bottom() - 1.0;
+                painter.line_segment(
+                    [
+                        Pos2::new(cell_rect.left(), y),
+                        Pos2::new(cell_rect.right(), y),
+                    ],
+                    Stroke::new(1.0, fg),
+                );
+            }
+            if flags.contains(Flags::STRIKEOUT) {
+                let y = cell_rect.center().y;
+                painter.line_segment(
+                    [
+                        Pos2::new(cell_rect.left(), y),
+                        Pos2::new(cell_rect.right(), y),
+                    ],
+                    Stroke::new(1.0, fg),
+                );
+            }
+        }
+
+        // Non-block cursors, and a hollow block when the window is unfocused.
+        if cursor.shape != CursorShape::Hidden && (0..self.rows as i32).contains(&cursor_line) {
+            let pos = origin
+                + Vec2::new(
+                    cursor.point.column.0 as f32 * self.cell.x,
+                    cursor_line as f32 * self.cell.y,
+                );
+            let r = Rect::from_min_size(pos, self.cell);
+            let color = self.resolve(Color::Named(NamedColor::Cursor));
+            match cursor.shape {
+                CursorShape::Block if focused => {} // drawn with the cell
+                CursorShape::Underline => {
+                    painter.rect_filled(
+                        Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 2.0), r.max),
+                        0.0,
+                        color,
+                    );
+                }
+                CursorShape::Beam => {
+                    painter.rect_filled(
+                        Rect::from_min_max(r.min, Pos2::new(r.left() + 2.0, r.bottom())),
+                        0.0,
+                        color,
+                    );
+                }
+                _ => {
+                    painter.rect_stroke(r, 0.0, Stroke::new(1.0, color), StrokeKind::Inside);
+                }
+            }
+        }
+    }
+
+    /// Foreground colour, with bold brightening the 8 basic colours and dim
+    /// darkening, as xterm and PuTTY do.
+    fn resolve_fg(&self, color: Color, flags: Flags) -> Color32 {
+        let color = match color {
+            Color::Named(n) if flags.contains(Flags::BOLD) && (n as usize) < 8 => {
+                Color::Indexed(n as u8 + 8)
+            }
+            Color::Indexed(i) if flags.contains(Flags::BOLD) && i < 8 => Color::Indexed(i + 8),
+            other => other,
+        };
+        let c = self.resolve(color);
+        if flags.contains(Flags::DIM) {
+            c.gamma_multiply(0.66)
+        } else {
+            c
+        }
+    }
+
+    fn resolve(&self, color: Color) -> Color32 {
+        let rgb = match color {
+            Color::Spec(rgb) => rgb,
+            Color::Named(n) => self.resolve_rgb(n as usize),
+            Color::Indexed(i) => self.resolve_rgb(i as usize),
+        };
+        Color32::from_rgb(rgb.r, rgb.g, rgb.b)
+    }
+
+    /// A palette entry, honouring colours the remote program changed (OSC 4/10/11).
+    fn resolve_rgb(&self, index: usize) -> Rgb {
+        self.term.colors()[index].unwrap_or_else(|| palette::default(index))
+    }
+}
+
+/// Convert an egui key press into terminal bytes. Plain printable keys are
+/// left to `Event::Text`, which knows the keyboard layout.
+fn key_event_bytes(key: egui::Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    use egui::Key as K;
+    // On Windows, AltGr arrives as Ctrl+Alt; its characters come as text.
+    let altgr = m.ctrl && m.alt;
+    let mods = Mods {
+        shift: m.shift,
+        ctrl: m.ctrl,
+        alt: m.alt,
+    };
+    let special = match key {
+        K::Enter => Some(Key::Enter),
+        K::Tab => Some(Key::Tab),
+        K::Backspace => Some(Key::Backspace),
+        K::Escape => Some(Key::Escape),
+        K::ArrowUp => Some(Key::Up),
+        K::ArrowDown => Some(Key::Down),
+        K::ArrowLeft => Some(Key::Left),
+        K::ArrowRight => Some(Key::Right),
+        K::Home => Some(Key::Home),
+        K::End => Some(Key::End),
+        K::Insert => Some(Key::Insert),
+        K::Delete => Some(Key::Delete),
+        K::PageUp => Some(Key::PageUp),
+        K::PageDown => Some(Key::PageDown),
+        K::F1 => Some(Key::F(1)),
+        K::F2 => Some(Key::F(2)),
+        K::F3 => Some(Key::F(3)),
+        K::F4 => Some(Key::F(4)),
+        K::F5 => Some(Key::F(5)),
+        K::F6 => Some(Key::F(6)),
+        K::F7 => Some(Key::F(7)),
+        K::F8 => Some(Key::F(8)),
+        K::F9 => Some(Key::F(9)),
+        K::F10 => Some(Key::F(10)),
+        K::F11 => Some(Key::F(11)),
+        K::F12 => Some(Key::F(12)),
+        _ => None,
+    };
+    if let Some(k) = special {
+        return input::encode(k, mods, app_cursor);
+    }
+
+    // Ctrl+key and Alt+key produce no text event, so encode them here.
+    if !(m.ctrl || m.alt) || altgr {
+        return None;
+    }
+    let c = key_char(key)?;
+    let c = if m.shift && !m.ctrl {
+        c.to_ascii_uppercase()
+    } else {
+        c
+    };
+    input::encode(Key::Char(c), mods, app_cursor)
+}
+
+/// The character on a key, for Ctrl/Alt combinations.
+fn key_char(key: egui::Key) -> Option<char> {
+    let name = key.symbol_or_name();
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Some(c.to_ascii_lowercase()),
+        _ if key == egui::Key::Space => Some(' '),
+        _ => None,
+    }
+}
+
+/// The colour scheme: a dark background with xterm-like colours, softened
+/// for readability (pure xterm blue is hard to read on black).
+mod palette {
+    use alacritty_terminal::vte::ansi::{NamedColor, Rgb};
+
+    const fn rgb(hex: u32) -> Rgb {
+        Rgb {
+            r: (hex >> 16) as u8,
+            g: (hex >> 8) as u8,
+            b: hex as u8,
+        }
+    }
+
+    const ANSI: [Rgb; 16] = [
+        rgb(0x1c1c1c), // black
+        rgb(0xd0453c), // red
+        rgb(0x5fae4c), // green
+        rgb(0xd7af3c), // yellow
+        rgb(0x4a7fd4), // blue
+        rgb(0xb05fbe), // magenta
+        rgb(0x3fa9b5), // cyan
+        rgb(0xd0d0d0), // white
+        rgb(0x707070), // bright black
+        rgb(0xff6b5e), // bright red
+        rgb(0x8ad86f), // bright green
+        rgb(0xffd866), // bright yellow
+        rgb(0x7aa8ff), // bright blue
+        rgb(0xdd8ae8), // bright magenta
+        rgb(0x6fdbe6), // bright cyan
+        rgb(0xffffff), // bright white
+    ];
+
+    const FOREGROUND: Rgb = rgb(0xd0d0d0);
+    const BACKGROUND: Rgb = rgb(0x121212);
+    const CURSOR: Rgb = rgb(0xe0e0e0);
+
+    /// Default colour for a palette index: 0-15 ANSI, 16-231 the 6x6x6
+    /// colour cube, 232-255 greys, then the named special colours.
+    pub fn default(index: usize) -> Rgb {
+        match index {
+            0..16 => ANSI[index],
+            16..232 => {
+                let i = index - 16;
+                let level = |v: usize| if v == 0 { 0 } else { (55 + v * 40) as u8 };
+                Rgb {
+                    r: level(i / 36),
+                    g: level((i / 6) % 6),
+                    b: level(i % 6),
+                }
+            }
+            232..256 => {
+                let v = (8 + (index - 232) * 10) as u8;
+                Rgb { r: v, g: v, b: v }
+            }
+            i if i == NamedColor::Foreground as usize => FOREGROUND,
+            i if i == NamedColor::Background as usize => BACKGROUND,
+            i if i == NamedColor::Cursor as usize => CURSOR,
+            i if i == NamedColor::BrightForeground as usize => ANSI[15],
+            i if i == NamedColor::DimForeground as usize => dim(FOREGROUND),
+            // DimBlack..DimWhite follow Cursor in order.
+            i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) => {
+                dim(ANSI[i - NamedColor::DimBlack as usize])
+            }
+            _ => FOREGROUND,
+        }
+    }
+
+    fn dim(c: Rgb) -> Rgb {
+        Rgb {
+            r: (c.r as u16 * 2 / 3) as u8,
+            g: (c.g as u16 * 2 / 3) as u8,
+            b: (c.b as u16 * 2 / 3) as u8,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cube_and_greys_match_xterm() {
+            assert_eq!(default(16), Rgb { r: 0, g: 0, b: 0 });
+            assert_eq!(default(196), Rgb { r: 255, g: 0, b: 0 });
+            assert_eq!(
+                default(231),
+                Rgb {
+                    r: 255,
+                    g: 255,
+                    b: 255
+                }
+            );
+            assert_eq!(default(232), Rgb { r: 8, g: 8, b: 8 });
+            assert_eq!(
+                default(255),
+                Rgb {
+                    r: 238,
+                    g: 238,
+                    b: 238
+                }
+            );
+        }
+    }
+}

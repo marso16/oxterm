@@ -4,9 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+alacritty_terminal = "0.26"
 anyhow = "1.0.105"
+arboard = "3"
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
+eframe = "0.38"
 rpassword = "7.5.5"
 # The `ring` crypto backend replaces the default `aws-lc-rs`, which needs the
 # NASM assembler to build for Windows. All other default features are kept.

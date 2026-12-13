@@ -15,6 +15,7 @@ use anyhow::Result;
 use oxterm::prompt::Prompter;
 use oxterm::ssh::{self, SharedPrompter};
 use russh::ChannelMsg;
+use russh::client::Handle;
 use tokio::sync::{mpsc, oneshot};
 
 /// Where to connect and how to log in.
@@ -51,8 +52,25 @@ pub enum FromServer {
     Connected,
     Output(Vec<u8>),
     Prompt(PromptRequest),
-    /// The session ended: `Ok(exit status)` or `Err(error message)`.
-    Closed(Result<Option<u32>, String>),
+    /// Logged in as this user (asked for if none was given), so a reconnect
+    /// doesn't ask again.
+    LoggedIn(String),
+    Closed(CloseReason),
+}
+
+/// Why a session ended; decides whether reconnecting automatically makes sense.
+#[derive(Debug)]
+pub enum CloseReason {
+    /// The remote shell ended, i.e. the user logged out. Carries the exit
+    /// status if the server sent one.
+    Exited(Option<u32>),
+    /// An established connection dropped.
+    Lost(String),
+    /// The server couldn't be reached, or went away while logging in.
+    Unreachable(String),
+    /// Something retrying won't fix: a rejected host key, a failed or
+    /// cancelled login, a refused shell.
+    Failed(String),
 }
 
 /// A question the UI must show; the answer goes back through `reply`.
@@ -87,8 +105,8 @@ impl Session {
         let ui = UiSender { tx: ui_tx, ctx };
         let task_params = params.clone();
         rt.spawn(async move {
-            let result = run(task_params, ui.clone(), server_rx).await;
-            ui.send(FromServer::Closed(result.map_err(|e| format!("{e:#}"))));
+            let reason = run(task_params, ui.clone(), server_rx).await;
+            ui.send(FromServer::Closed(reason));
         });
         Self {
             params,
@@ -160,8 +178,18 @@ impl Prompter for GuiPrompter {
 async fn run(
     params: ConnectParams,
     ui: UiSender,
-    mut from_ui: mpsc::UnboundedReceiver<ToServer>,
-) -> Result<Option<u32>> {
+    from_ui: mpsc::UnboundedReceiver<ToServer>,
+) -> CloseReason {
+    let session = match login(&params, &ui).await {
+        Ok(session) => session,
+        Err(e) if ssh::is_network_error(&e) => return CloseReason::Unreachable(format!("{e:#}")),
+        Err(e) => return CloseReason::Failed(format!("{e:#}")),
+    };
+    shell(session, &ui, from_ui).await
+}
+
+/// Connect, check the host key and log in.
+async fn login(params: &ConnectParams, ui: &UiSender) -> Result<Handle<ssh::Client>> {
     let prompter: SharedPrompter = Arc::new(GuiPrompter { ui: ui.clone() });
 
     ui.send(FromServer::Status(format!(
@@ -184,6 +212,26 @@ async fn run(
         &prompter,
     )
     .await?;
+    ui.send(FromServer::LoggedIn(user));
+    Ok(session)
+}
+
+/// Open the shell and pass data both ways until it ends.
+async fn shell(
+    session: Handle<ssh::Client>,
+    ui: &UiSender,
+    mut from_ui: mpsc::UnboundedReceiver<ToServer>,
+) -> CloseReason {
+    // Errors here mean the connection broke, unless they clearly didn't
+    // (e.g. the server refused a terminal).
+    let broke = |e: anyhow::Error| {
+        let msg = format!("{e:#}");
+        if ssh::is_network_error(&e) {
+            CloseReason::Lost(msg)
+        } else {
+            CloseReason::Failed(msg)
+        }
+    };
 
     // The UI reports its size as soon as it lays out; use the latest one.
     // Keystrokes typed before the shell exists are dropped.
@@ -194,38 +242,59 @@ async fn run(
         }
     }
 
-    let mut channel = session.channel_open_session().await?;
-    channel
-        .request_pty(false, "xterm-256color", cols.into(), rows.into(), 0, 0, &[])
-        .await?;
-    channel.request_shell(true).await?;
+    let opened = async {
+        let channel = session.channel_open_session().await?;
+        channel
+            .request_pty(false, "xterm-256color", cols.into(), rows.into(), 0, 0, &[])
+            .await?;
+        channel.request_shell(true).await?;
+        anyhow::Ok(channel)
+    };
+    let mut channel = match opened.await {
+        Ok(channel) => channel,
+        Err(e) => return broke(e),
+    };
     ui.send(FromServer::Connected);
 
     let mut exit_status = None;
-    loop {
+    let mut exited = false;
+    let reason = loop {
         tokio::select! {
-            msg = from_ui.recv() => match msg {
-                Some(ToServer::Input(bytes)) => channel.data_bytes(bytes).await?,
-                Some(ToServer::Resize { cols, rows }) => {
-                    channel.window_change(cols.into(), rows.into(), 0, 0).await?;
+            msg = from_ui.recv() => {
+                let sent = match msg {
+                    Some(ToServer::Input(bytes)) => channel.data_bytes(bytes).await,
+                    Some(ToServer::Resize { cols, rows }) => {
+                        channel.window_change(cols.into(), rows.into(), 0, 0).await
+                    }
+                    // The UI dropped its handle: the tab or window was closed.
+                    None => break CloseReason::Exited(None),
+                };
+                if let Err(e) = sent {
+                    break broke(e.into());
                 }
-                // The UI dropped its handle: the window or session was closed.
-                None => break,
-            },
+            }
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data }) => ui.send(FromServer::Output(data.to_vec())),
                 Some(ChannelMsg::ExtendedData { data, .. }) => {
                     ui.send(FromServer::Output(data.to_vec()));
                 }
-                Some(ChannelMsg::ExitStatus { exit_status: code }) => exit_status = Some(code),
-                Some(ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::ExitStatus { exit_status: code }) => {
+                    exit_status = Some(code);
+                    exited = true;
+                }
+                Some(ChannelMsg::ExitSignal { .. }) => exited = true,
+                // The server closed the shell's channel on purpose.
+                Some(ChannelMsg::Close) => break CloseReason::Exited(exit_status),
+                // The connection itself went away.
+                None if exited => break CloseReason::Exited(exit_status),
+                None => break CloseReason::Lost("the network connection closed unexpectedly".into()),
                 Some(_) => {}
             },
         }
-    }
+    };
 
     let _ = session
         .disconnect(russh::Disconnect::ByApplication, "", "en")
         .await;
-    Ok(exit_status)
+    reason
 }

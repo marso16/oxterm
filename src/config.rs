@@ -40,6 +40,8 @@ pub struct Settings {
     /// Last window size, restored on start.
     pub window_width: f32,
     pub window_height: f32,
+    /// Reconnect automatically when a connection drops.
+    pub auto_reconnect: bool,
 }
 
 impl Settings {
@@ -75,6 +77,7 @@ impl Default for Settings {
             scrollback_lines: 10_000,
             window_width: 760.0,
             window_height: 470.0,
+            auto_reconnect: true,
         }
     }
 }

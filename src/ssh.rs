@@ -14,6 +14,7 @@ use russh::keys::{
     self, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
 };
 use russh::{MethodKind, MethodSet};
+use tokio::net::TcpStream;
 
 use crate::prompt::Prompter;
 
@@ -99,13 +100,54 @@ pub async fn connect(host: &str, port: u16, prompter: SharedPrompter) -> Result<
         port,
         prompter,
     };
-    client::connect(config, (host, port), handler)
+    let context = || format!("could not connect to {host}:{port}");
+    // Give up on unreachable hosts after a while rather than waiting for the
+    // operating system's much longer timeout. Only the TCP connection is
+    // timed: the host-key question that follows waits for the user.
+    let socket = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await
+    {
+        Ok(result) => result.with_context(context)?,
+        Err(_) => {
+            let timed_out =
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out");
+            return Err(anyhow::Error::new(timed_out).context(context()));
+        }
+    };
+    let _ = socket.set_nodelay(true);
+    client::connect_stream(config, socket, handler)
         .await
         .map_err(|e| match e.downcast_ref::<russh::Error>() {
             Some(russh::Error::UnknownKey) => anyhow!("the server's host key was not accepted"),
             _ => e,
         })
-        .with_context(|| format!("could not connect to {host}:{port}"))
+        .with_context(context)
+}
+
+/// How long to wait for the server to accept the TCP connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Whether an error means the network or the server went away, so trying
+/// again later may work; as opposed to e.g. a rejected host key or a failed
+/// login, which retrying won't fix.
+pub fn is_network_error(error: &anyhow::Error) -> bool {
+    use russh::Error as E;
+    error.chain().any(|cause| {
+        cause.is::<std::io::Error>()
+            || matches!(
+                cause.downcast_ref::<E>(),
+                Some(
+                    E::IO(_)
+                        | E::Disconnect
+                        | E::HUP
+                        | E::ConnectionTimeout
+                        | E::KeepaliveTimeout
+                        | E::InactivityTimeout
+                        | E::SendError
+                        | E::RecvError
+                        | E::Elapsed(_)
+                )
+            )
+    })
 }
 
 /// Ask the user something from async code without blocking the runtime.

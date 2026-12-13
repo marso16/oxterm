@@ -518,6 +518,19 @@ fn settings_ui(ui: &mut egui::Ui, store: &ConfigStore, settings: &mut Settings) 
                         )
                         .changed();
                     ui.end_row();
+
+                    ui.label("Connection");
+                    changed |= ui
+                        .checkbox(
+                            &mut settings.auto_reconnect,
+                            "Reconnect when the connection drops",
+                        )
+                        .on_hover_text(
+                            "Retries after 2, 4, 8 … up to 30 seconds. Not after you log out \
+                             or a login fails.",
+                        )
+                        .changed();
+                    ui.end_row();
                 });
             ui.add_space(6.0);
             let mode = if store.is_portable() {

@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod input;
+pub mod links;
 pub mod prompt;
 pub mod putty;
 pub mod ssh;

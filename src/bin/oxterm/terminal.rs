@@ -4,7 +4,7 @@
 use std::sync::mpsc as std_mpsc;
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
@@ -17,9 +17,29 @@ use eframe::egui::{
 };
 use oxterm::config::Settings;
 use oxterm::input::{self, Key, Mods};
+use oxterm::links;
 
 /// Space between the window edge and the character grid.
 const PADDING: f32 = 4.0;
+/// Longest wrapped line searched for a link, in rows.
+const MAX_LINK_ROWS: i32 = 100;
+/// Longest OSC 8 link followed across cells.
+const MAX_LINK_CELLS: usize = 8192;
+
+/// A link on screen: the grid cells from `start` to `end` (inclusive, in
+/// reading order, possibly over several rows) and where it leads.
+#[derive(Clone, Debug)]
+struct Link {
+    start: Point,
+    end: Point,
+    url: String,
+}
+
+impl Link {
+    fn contains(&self, point: Point) -> bool {
+        self.start <= point && point <= self.end
+    }
+}
 
 /// Things the terminal wants the app to do.
 pub enum Action {
@@ -52,6 +72,8 @@ pub struct TerminalView {
     font_size: f32,
     /// Fractional wheel movement carried over between frames.
     scroll_accum: f32,
+    /// The link under the mouse while Ctrl is held.
+    hovered_link: Option<Link>,
 }
 
 impl TerminalView {
@@ -72,6 +94,7 @@ impl TerminalView {
             cell: Vec2::new(8.0, 16.0),
             font_size: settings.font_size,
             scroll_accum: 0.0,
+            hovered_link: None,
         }
     }
 
@@ -84,6 +107,11 @@ impl TerminalView {
     pub fn print_local(&mut self, text: &str) {
         let text = text.replace('\n', "\r\n");
         self.feed(format!("\r\n\x1b[1;33m{text}\x1b[0m\r\n").as_bytes());
+    }
+
+    /// All tabs share one font size; zooming in one tab changes them all.
+    pub fn set_font_size(&mut self, size: f32) {
+        self.font_size = size;
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -124,7 +152,13 @@ impl TerminalView {
         self.handle_mouse(ui, &response, grid_origin, &mut actions);
         self.drain_events(&mut actions);
 
-        if response.hovered() {
+        if let Some(link) = &self.hovered_link {
+            ui.set_cursor_icon(CursorIcon::PointingHand);
+            // Show where it leads: an OSC 8 link's text can say anything.
+            response
+                .clone()
+                .on_hover_text_at_pointer(format!("{}\nCtrl+click to open", link.url));
+        } else if response.hovered() {
             ui.set_cursor_icon(CursorIcon::Text);
         }
         self.paint(ui, rect, grid_origin, &font, focused);
@@ -251,6 +285,20 @@ impl TerminalView {
             }
         }
 
+        // Links: Ctrl+hover underlines them, Ctrl+click opens them in the browser.
+        let ctrl = ui.input(|i| i.modifiers.ctrl);
+        self.hovered_link = match response.hover_pos() {
+            Some(pos) if ctrl => self.link_at(self.grid_point(pos, origin).0),
+            _ => None,
+        };
+        if ctrl
+            && response.clicked_by(PointerButton::Primary)
+            && let Some(link) = &self.hovered_link
+        {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(&link.url));
+            return;
+        }
+
         // Selection: drag to select, double-click for a word, triple-click
         // for a line. Like PuTTY, selecting copies to the clipboard.
         if let Some(pos) = response.interact_pointer_pos() {
@@ -296,6 +344,90 @@ impl TerminalView {
         };
         let offset = self.term.grid().display_offset() as i32;
         (Point::new(Line(row as i32 - offset), Column(col)), side)
+    }
+
+    /// The web link at a grid cell: one a program marked with OSC 8, or an
+    /// address in the text, which may wrap onto following rows.
+    fn link_at(&self, point: Point) -> Option<Link> {
+        let grid = self.term.grid();
+        let (top, bottom) = (grid.topmost_line(), grid.bottommost_line());
+        let last_col = grid.columns() - 1;
+        if point.line < top || point.line > bottom {
+            return None;
+        }
+
+        if let Some(target) = grid[point.line][point.column].hyperlink() {
+            if !links::is_openable(target.uri()) {
+                return None;
+            }
+            let same = |p: Point| grid[p.line][p.column].hyperlink().as_ref() == Some(&target);
+            let step = |p: Point, forward: bool| -> Option<Point> {
+                match (forward, p.column.0) {
+                    (true, c) if c < last_col => Some(Point::new(p.line, Column(c + 1))),
+                    (true, _) if p.line < bottom => Some(Point::new(p.line + 1, Column(0))),
+                    (false, c) if c > 0 => Some(Point::new(p.line, Column(c - 1))),
+                    (false, _) if p.line > top => Some(Point::new(p.line - 1, Column(last_col))),
+                    _ => None,
+                }
+            };
+            let (mut start, mut end) = (point, point);
+            for _ in 0..MAX_LINK_CELLS {
+                match step(start, false) {
+                    Some(p) if same(p) => start = p,
+                    _ => break,
+                }
+            }
+            for _ in 0..MAX_LINK_CELLS {
+                match step(end, true) {
+                    Some(p) if same(p) => end = p,
+                    _ => break,
+                }
+            }
+            return Some(Link {
+                start,
+                end,
+                url: target.uri().to_string(),
+            });
+        }
+
+        // The whole logical line: rows joined where the text wrapped.
+        let wraps = |line: Line| grid[line][Column(last_col)].flags.contains(Flags::WRAPLINE);
+        let mut first = point.line;
+        while first > top && point.line.0 - first.0 < MAX_LINK_ROWS && wraps(first - 1) {
+            first -= 1;
+        }
+        let mut last = point.line;
+        while last < bottom && last.0 - point.line.0 < MAX_LINK_ROWS && wraps(last) {
+            last += 1;
+        }
+        let mut chars = Vec::new();
+        let mut points = Vec::new();
+        for line in first.0..=last.0 {
+            for col in 0..=last_col {
+                let cell = &grid[Line(line)][Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                chars.push(cell.c);
+                points.push(Point::new(Line(line), Column(col)));
+            }
+        }
+        links::find_urls(&chars).into_iter().find_map(|range| {
+            let mut end = points[range.end - 1];
+            // A wide last character also covers the cell after it.
+            if grid[end.line][end.column].flags.contains(Flags::WIDE_CHAR) {
+                end.column += 1;
+            }
+            let link = Link {
+                start: points[range.start],
+                end,
+                url: chars[range].iter().collect(),
+            };
+            link.contains(point).then_some(link)
+        })
     }
 
     fn copy_selection(&self, ui: &egui::Ui) {
@@ -363,6 +495,7 @@ impl TerminalView {
         let cursor = content.cursor;
         let cursor_line = cursor.point.line.0 + offset;
         let selection = content.selection;
+        let link = self.hovered_link.as_ref();
 
         for indexed in content.display_iter {
             let cell = indexed.cell;
@@ -412,7 +545,9 @@ impl TerminalView {
                 }
                 painter.text(pos, Align2::LEFT_TOP, text, font.clone(), fg);
             }
-            if flags.intersects(Flags::ALL_UNDERLINES) {
+            if flags.intersects(Flags::ALL_UNDERLINES)
+                || link.is_some_and(|l| l.contains(indexed.point))
+            {
                 let y = cell_rect.bottom() - 1.0;
                 painter.line_segment(
                     [

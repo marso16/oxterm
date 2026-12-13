@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::forward::{self, Forward};
+
 pub const PORTABLE_FILE_NAME: &str = "oxterm.toml";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -42,6 +44,8 @@ pub struct Settings {
     pub window_height: f32,
     /// Reconnect automatically when a connection drops.
     pub auto_reconnect: bool,
+    /// Look for a newer release when Oxterm starts (Windows only).
+    pub check_updates: bool,
 }
 
 impl Settings {
@@ -78,6 +82,7 @@ impl Default for Settings {
             window_width: 760.0,
             window_height: 470.0,
             auto_reconnect: true,
+            check_updates: true,
         }
     }
 }
@@ -97,6 +102,11 @@ pub struct SavedSession {
     pub user: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<PathBuf>,
+    /// Port forwards started with every connection, written like OpenSSH's
+    /// options: `forwards = ["L 8080:localhost:80", "D 1080"]`. See
+    /// [`crate::forward`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<Forward>,
 }
 
 fn default_port() -> u16 {
@@ -121,7 +131,7 @@ impl SavedSession {
         if self.port == 0 {
             return Err("Port 0 is not valid.".into());
         }
-        Ok(())
+        forward::check_list(&self.forwards)
     }
 }
 
@@ -310,6 +320,7 @@ mod tests {
             port: 22,
             user: "ubuntu".into(),
             identity: None,
+            forwards: Vec::new(),
         }
     }
 
@@ -339,6 +350,10 @@ mod tests {
         s.folder = "work/prod".into();
         s.port = 2222;
         s.identity = Some(PathBuf::from(r"C:\Users\me\key.pem"));
+        s.forwards = vec![
+            "L 8080:localhost:80".parse().unwrap(),
+            "D 1080".parse().unwrap(),
+        ];
         store
             .update(|c| {
                 c.settings.font_size = 18.0;
@@ -414,6 +429,12 @@ mod tests {
         let mut s = session("x");
         s.user = "two words".into();
         assert!(c.upsert(None, s).is_err());
+        let mut s = session("x");
+        s.forwards = vec![
+            "L 8080:a:80".parse().unwrap(),
+            "L 8080:b:80".parse().unwrap(),
+        ];
+        assert!(c.upsert(None, s).is_err(), "same local port twice");
         assert!(c.sessions.is_empty());
 
         // An empty user is allowed: it is asked for when connecting.
@@ -428,6 +449,19 @@ mod tests {
         let c: Config = toml::from_str(text).unwrap();
         assert_eq!(c.sessions[0].port, 22);
         assert_eq!(c.settings, Settings::default());
+    }
+
+    #[test]
+    fn forwards_are_read_from_the_file() {
+        let text = "[[session]]\nname = \"db\"\nhost = \"h\"\n\
+                    forwards = [\"L 5432:localhost:5432\", \"R 9000:localhost:3000\"]\n";
+        let c: Config = toml::from_str(text).unwrap();
+        let f = &c.sessions[0].forwards;
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[1].to_string(), "R 9000:localhost:3000");
+        // A mistyped forward is reported, not silently dropped.
+        let bad = "[[session]]\nname = \"db\"\nhost = \"h\"\nforwards = [\"L 5432\"]\n";
+        assert!(toml::from_str::<Config>(bad).is_err());
     }
 
     #[test]

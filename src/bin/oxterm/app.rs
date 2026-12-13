@@ -5,6 +5,7 @@
 //! output arrives and a "!" when a dialog (passphrase, host key, ...) waits.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Key, RichText, ViewportCommand};
@@ -16,6 +17,7 @@ use crate::session::{
 };
 use crate::terminal::{Action, TerminalView};
 use crate::theme;
+use crate::update::{self, Updater};
 
 const APP_NAME: &str = "Oxterm";
 /// Settings are saved this long after the last change (zoom, resize, ...),
@@ -41,6 +43,8 @@ pub struct OxtermApp {
     confirm: Option<Confirm>,
     /// Set once the user agreed to close the window with live sessions.
     closing: bool,
+    /// Looks for new releases; shown in the session manager.
+    updater: Updater,
 }
 
 struct Tab {
@@ -114,6 +118,8 @@ enum TabAction {
 enum Confirm {
     CloseTab(u64),
     Quit,
+    /// Close everything to install this update.
+    InstallUpdate(PathBuf),
 }
 
 impl OxtermApp {
@@ -139,6 +145,7 @@ impl OxtermApp {
             Ok(None) => TabContent::Launcher(Box::new(Launcher::new(None))),
             Err(error) => TabContent::Launcher(Box::new(Launcher::new(Some(error)))),
         };
+        let updater = Updater::new(cc.egui_ctx.clone(), settings.check_updates);
         Self {
             rt,
             tabs: vec![Tab {
@@ -154,6 +161,7 @@ impl OxtermApp {
             shortcuts: Vec::new(),
             confirm: None,
             closing: false,
+            updater,
         }
     }
 
@@ -372,19 +380,22 @@ impl OxtermApp {
                     "Close tab",
                 )
             }
-            Confirm::Quit => {
-                let live = self.tabs.iter().filter(|t| t.is_live()).count();
-                let sessions = if live == 1 {
-                    "1 session is".to_string()
-                } else {
-                    format!("{live} sessions are")
-                };
-                (
-                    "Close Oxterm",
-                    format!("{sessions} still connected. Close them all and quit?"),
-                    "Close all",
-                )
-            }
+            Confirm::Quit => (
+                "Close Oxterm",
+                format!(
+                    "{} still connected. Close them all and quit?",
+                    self.live_sessions()
+                ),
+                "Close all",
+            ),
+            Confirm::InstallUpdate(_) => (
+                "Install update",
+                format!(
+                    "{} still connected. Oxterm must close to update. Close them all and update?",
+                    self.live_sessions()
+                ),
+                "Close and update",
+            ),
         };
 
         let answer = theme::modal(ctx, "confirm", title, theme::AMBER, |ui| {
@@ -414,8 +425,30 @@ impl OxtermApp {
                 self.closing = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
+            (Some(true), Some(Confirm::InstallUpdate(msi))) => self.install_update(ctx, msi),
             (Some(false), _) | (Some(true), None) => {}
             (None, confirm) => self.confirm = confirm,
+        }
+    }
+
+    /// "1 session is" / "3 sessions are", for the confirmations.
+    fn live_sessions(&self) -> String {
+        match self.tabs.iter().filter(|t| t.is_live()).count() {
+            1 => "1 session is".to_string(),
+            n => format!("{n} sessions are"),
+        }
+    }
+
+    /// Start the installer (it waits until Oxterm has closed) and close.
+    fn install_update(&mut self, ctx: &egui::Context, msi: PathBuf) {
+        match update::launch_installer(&msi) {
+            Ok(()) => {
+                self.closing = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Err(e) => self
+                .updater
+                .install_failed(format!("could not start the installer: {e}")),
         }
     }
 
@@ -679,6 +712,8 @@ impl eframe::App for OxtermApp {
             self.apply(action, &ctx);
         }
 
+        self.updater.poll();
+
         let keyboard = self.confirm.is_none();
         let mut replace = None;
         let mut changed = false;
@@ -686,8 +721,12 @@ impl eframe::App for OxtermApp {
         let title = match &mut tab.content {
             TabContent::Launcher(launcher) => {
                 enable_paste_in_text_fields(&ctx);
-                let (connect, settings_changed) =
-                    launcher.show(ui, &mut self.store, &mut self.settings);
+                let (connect, settings_changed) = launcher.show(
+                    ui,
+                    &mut self.store,
+                    &mut self.settings,
+                    &mut self.updater,
+                );
                 changed = settings_changed;
                 if let Some(params) = connect {
                     replace = Some(TabContent::Terminal(Box::new(TerminalScreen::start(
@@ -716,6 +755,13 @@ impl eframe::App for OxtermApp {
         };
         if let Some(content) = replace {
             tab.content = content;
+        }
+        if let Some(msi) = self.updater.take_install() {
+            if self.tabs.iter().any(Tab::is_live) {
+                self.confirm = Some(Confirm::InstallUpdate(msi));
+            } else {
+                self.install_update(&ctx, msi);
+            }
         }
         if changed {
             self.settings_changed();

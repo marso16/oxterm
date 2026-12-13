@@ -13,6 +13,7 @@ mod launcher;
 mod session;
 mod terminal;
 mod theme;
+mod update;
 
 use std::path::PathBuf;
 
@@ -82,6 +83,7 @@ fn start_params(store: &ConfigStore) -> Result<Option<ConnectParams>, String> {
         port: cli.port,
         user,
         identity: cli.identity,
+        forwards: Vec::new(),
         name: None,
     }))
 }

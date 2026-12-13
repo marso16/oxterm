@@ -16,16 +16,19 @@ use russh::keys::{
 use russh::{MethodKind, MethodSet};
 use tokio::net::TcpStream;
 
+use crate::forward::RemoteTable;
 use crate::prompt::Prompter;
 
 pub type SharedPrompter = Arc<dyn Prompter>;
 
-/// Event handler for the SSH connection. Its main job is checking the
-/// server's host key against `~/.ssh/known_hosts`.
+/// Event handler for the SSH connection. It checks the server's host key
+/// against `~/.ssh/known_hosts`, and serves connections the server passes
+/// on for remote port forwards.
 pub struct Client {
     host: String,
     port: u16,
     prompter: SharedPrompter,
+    remote_forwards: RemoteTable,
 }
 
 impl client::Handler for Client {
@@ -39,6 +42,20 @@ impl client::Handler for Client {
         let (host, port, prompter) = (self.host.clone(), self.port, self.prompter.clone());
         // Prompting blocks until the user answers, so keep it off the async workers.
         tokio::task::spawn_blocking(move || verify_host_key(&host, port, &key, &*prompter)).await?
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.remote_forwards.serve(channel, connected_port, reply);
+        Ok(())
     }
 }
 
@@ -86,8 +103,15 @@ fn verify_host_key(
     }
 }
 
-/// Open the TCP connection and do the SSH key exchange.
-pub async fn connect(host: &str, port: u16, prompter: SharedPrompter) -> Result<Handle<Client>> {
+/// Open the TCP connection and do the SSH key exchange. `remote_forwards`
+/// is filled in later by [`crate::forward::start`]; pass an empty one when
+/// not forwarding.
+pub async fn connect(
+    host: &str,
+    port: u16,
+    prompter: SharedPrompter,
+    remote_forwards: RemoteTable,
+) -> Result<Handle<Client>> {
     let config = Arc::new(client::Config {
         // Send keep-alives so idle sessions survive NAT and firewalls.
         keepalive_interval: Some(Duration::from_secs(30)),
@@ -99,6 +123,7 @@ pub async fn connect(host: &str, port: u16, prompter: SharedPrompter) -> Result<
         host: host.to_string(),
         port,
         prompter,
+        remote_forwards,
     };
     let context = || format!("could not connect to {host}:{port}");
     // Give up on unreachable hosts after a while rather than waiting for the

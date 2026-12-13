@@ -13,6 +13,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use oxterm::config::ConfigStore;
+use oxterm::forward::{self, Forward, Kind, RemoteTable};
 use oxterm::prompt::Prompter;
 use oxterm::ssh::{self, SharedPrompter};
 
@@ -40,6 +41,24 @@ pub struct Cli {
     #[arg(short = 'i', long = "identity")]
     identity: Option<PathBuf>,
 
+    /// Forward a local port to a host reached from the server:
+    /// [bind_address:]port:host:hostport (repeatable)
+    #[arg(short = 'L', value_name = "SPEC")]
+    local: Vec<String>,
+
+    /// Forward a port on the server to a host reached from here:
+    /// [bind_address:]port:host:hostport (repeatable)
+    #[arg(short = 'R', value_name = "SPEC")]
+    remote: Vec<String>,
+
+    /// Run a SOCKS proxy on a local port: [bind_address:]port (repeatable)
+    #[arg(short = 'D', value_name = "SPEC")]
+    dynamic: Vec<String>,
+
+    /// Don't open a shell; only forward ports until Ctrl+C
+    #[arg(short = 'N', conflicts_with = "command")]
+    no_shell: bool,
+
     /// Command to run instead of an interactive shell
     #[arg(trailing_var_arg = true)]
     command: Vec<String>,
@@ -51,11 +70,32 @@ struct Target {
     host: String,
     port: u16,
     identity: Option<PathBuf>,
+    forwards: Vec<Forward>,
     command: Vec<String>,
 }
 
 impl Cli {
+    /// The forwards given with -L, -R and -D, in that order.
+    fn forwards(&self) -> Result<Vec<Forward>> {
+        let given = [
+            (Kind::Local, &self.local),
+            (Kind::Remote, &self.remote),
+            (Kind::Dynamic, &self.dynamic),
+        ];
+        let mut forwards = Vec::new();
+        for (kind, specs) in given {
+            for spec in specs {
+                let forward = format!("{} {spec}", kind.letter())
+                    .parse::<Forward>()
+                    .map_err(|e| anyhow::anyhow!("-{}: {e}", kind.letter()))?;
+                forwards.push(forward);
+            }
+        }
+        Ok(forwards)
+    }
+
     fn target(self) -> Result<Target> {
+        let extra_forwards = self.forwards()?;
         if let Some(name) = &self.session {
             let store = ConfigStore::load_default();
             if let Some(e) = store.load_error() {
@@ -67,12 +107,21 @@ impl Cli {
                 .with_context(|| format!("no saved session named '{name}'"))?;
             // With --session there is no destination, so a first positional
             // word belongs to the command.
-            let command = self.destination.into_iter().chain(self.command).collect();
+            let command: Vec<String> =
+                self.destination.into_iter().chain(self.command).collect();
+            if self.no_shell && !command.is_empty() {
+                bail!("-N can't be combined with a command");
+            }
+            // The saved forwards, plus any given on the command line.
+            let mut forwards = saved.forwards.clone();
+            forwards.extend(extra_forwards);
+            forward::check_list(&forwards).map_err(|e| anyhow::anyhow!(e))?;
             return Ok(Target {
                 user: self.user.unwrap_or_else(|| saved.user.clone()),
                 host: saved.host.clone(),
                 port: saved.port,
                 identity: self.identity.or_else(|| saved.identity.clone()),
+                forwards,
                 command,
             });
         }
@@ -89,11 +138,13 @@ impl Cli {
             Some(u) => u,
             None => local_user().context("no user name given; use user@host or -l <user>")?,
         };
+        forward::check_list(&extra_forwards).map_err(|e| anyhow::anyhow!(e))?;
         Ok(Target {
             user,
             host,
             port: self.port,
             identity: self.identity,
+            forwards: extra_forwards,
             command: self.command,
         })
     }
@@ -160,10 +211,16 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<u32> {
-    let t = Cli::parse().target()?;
+    let cli = Cli::parse();
+    let no_shell = cli.no_shell;
+    let t = cli.target()?;
+    if no_shell && t.forwards.is_empty() {
+        bail!("-N only makes sense with port forwards (-L, -R, -D or a saved session that has some)");
+    }
     let prompter: SharedPrompter = Arc::new(ConsolePrompter);
 
-    let mut session = ssh::connect(&t.host, t.port, prompter.clone()).await?;
+    let remote = RemoteTable::default();
+    let mut session = ssh::connect(&t.host, t.port, prompter.clone(), remote.clone()).await?;
     let user = if t.user.is_empty() {
         ssh::ask_login_name(&prompter, &t.host).await?
     } else {
@@ -178,8 +235,36 @@ async fn run() -> Result<u32> {
     )
     .await?;
 
-    let command = (!t.command.is_empty()).then(|| t.command.join(" "));
-    let code = shell::run(&session, command.as_deref()).await?;
+    let session = Arc::new(session);
+    // Kept until the end: dropping it closes the local ports.
+    let (_forwards, reports) = forward::start(&session, &t.forwards, &remote).await;
+    for report in &reports {
+        let mark = if report.ok { "" } else { "warning: " };
+        eprintln!("oxterm: {mark}{}", report.text);
+    }
+
+    let code = if no_shell {
+        if reports.iter().all(|r| !r.ok) {
+            bail!("no port forward could be started");
+        }
+        eprintln!("oxterm: forwarding ports; press Ctrl+C to stop.");
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = &mut ctrl_c => break 0,
+                _ = tick.tick() => {
+                    if session.is_closed() {
+                        bail!("the connection to {} closed", t.host);
+                    }
+                }
+            }
+        }
+    } else {
+        let command = (!t.command.is_empty()).then(|| t.command.join(" "));
+        shell::run(&session, command.as_deref()).await?
+    };
 
     // The server may already have closed the connection; that's fine.
     let _ = session

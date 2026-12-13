@@ -12,6 +12,7 @@ use std::sync::mpsc as std_mpsc;
 use eframe::egui;
 
 use anyhow::Result;
+use oxterm::forward::{self, Forward, RemoteTable};
 use oxterm::prompt::Prompter;
 use oxterm::ssh::{self, SharedPrompter};
 use russh::ChannelMsg;
@@ -25,6 +26,8 @@ pub struct ConnectParams {
     pub port: u16,
     pub user: String,
     pub identity: Option<PathBuf>,
+    /// Port forwards to start once logged in.
+    pub forwards: Vec<Forward>,
     /// The saved session's name, if it came from one.
     pub name: Option<String>,
 }
@@ -180,23 +183,33 @@ async fn run(
     ui: UiSender,
     from_ui: mpsc::UnboundedReceiver<ToServer>,
 ) -> CloseReason {
-    let session = match login(&params, &ui).await {
-        Ok(session) => session,
+    let remote = RemoteTable::default();
+    let session = match login(&params, &ui, remote.clone()).await {
+        Ok(session) => Arc::new(session),
         Err(e) if ssh::is_network_error(&e) => return CloseReason::Unreachable(format!("{e:#}")),
         Err(e) => return CloseReason::Failed(format!("{e:#}")),
     };
-    shell(session, &ui, from_ui).await
+    if !params.forwards.is_empty() {
+        ui.send(FromServer::Status("Starting port forwards…".into()));
+    }
+    // Kept until the shell ends: dropping it closes the local ports.
+    let (_forwards, reports) = forward::start(&session, &params.forwards, &remote).await;
+    shell(session, &ui, from_ui, reports).await
 }
 
 /// Connect, check the host key and log in.
-async fn login(params: &ConnectParams, ui: &UiSender) -> Result<Handle<ssh::Client>> {
+async fn login(
+    params: &ConnectParams,
+    ui: &UiSender,
+    remote: RemoteTable,
+) -> Result<Handle<ssh::Client>> {
     let prompter: SharedPrompter = Arc::new(GuiPrompter { ui: ui.clone() });
 
     ui.send(FromServer::Status(format!(
         "Connecting to {}:{}…",
         params.host, params.port
     )));
-    let mut session = ssh::connect(&params.host, params.port, prompter.clone()).await?;
+    let mut session = ssh::connect(&params.host, params.port, prompter.clone(), remote).await?;
 
     let user = if params.user.is_empty() {
         ssh::ask_login_name(&prompter, &params.host).await?
@@ -216,11 +229,13 @@ async fn login(params: &ConnectParams, ui: &UiSender) -> Result<Handle<ssh::Clie
     Ok(session)
 }
 
-/// Open the shell and pass data both ways until it ends.
+/// Open the shell and pass data both ways until it ends. `reports` says how
+/// starting the port forwards went; it's printed above the shell's output.
 async fn shell(
-    session: Handle<ssh::Client>,
+    session: Arc<Handle<ssh::Client>>,
     ui: &UiSender,
     mut from_ui: mpsc::UnboundedReceiver<ToServer>,
+    reports: Vec<forward::Report>,
 ) -> CloseReason {
     // Errors here mean the connection broke, unless they clearly didn't
     // (e.g. the server refused a terminal).
@@ -255,6 +270,12 @@ async fn shell(
         Err(e) => return broke(e),
     };
     ui.send(FromServer::Connected);
+    for report in reports {
+        // Dim when it worked, yellow when it didn't.
+        let style = if report.ok { "2" } else { "33" };
+        let line = format!("\x1b[{style}m{}\x1b[0m\r\n", report.text);
+        ui.send(FromServer::Output(line.into_bytes()));
+    }
 
     let mut exit_status = None;
     let mut exited = false;

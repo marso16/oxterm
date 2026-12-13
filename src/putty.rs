@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 
 use crate::config::{Config, SavedSession};
+use crate::forward::{Forward, Kind};
 
 /// The registry path PuTTY uses (`PUTTY_REG_POS` + `\Sessions`).
 pub const SESSIONS_KEY: &str = r"Software\SimonTatham\PuTTY\Sessions";
@@ -27,6 +28,8 @@ pub struct PuttySession {
     /// PuTTY's protocol name: "ssh", "telnet", "serial", "raw", ...
     pub protocol: String,
     pub key_file: Option<PathBuf>,
+    /// Port forwards PuTTY could start; ones Oxterm can't read are skipped.
+    pub forwards: Vec<Forward>,
 }
 
 impl PuttySession {
@@ -70,6 +73,9 @@ impl PuttySession {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
             .map(PathBuf::from);
+        let forwards = get_str("PortForwardings")
+            .map(|list| parse_port_forwardings(&list))
+            .unwrap_or_default();
         Some(Self {
             name,
             host,
@@ -77,6 +83,7 @@ impl PuttySession {
             user,
             protocol,
             key_file,
+            forwards,
         })
     }
 
@@ -109,8 +116,68 @@ impl PuttySession {
             port: self.port,
             user: self.user.clone(),
             identity: self.key_file.clone(),
+            forwards: self.forwards.clone(),
         }
     }
+}
+
+/// Read PuTTY's `PortForwardings` value (see `gppmap`/`wmap` in PuTTY's
+/// `settings.c`): comma-separated `key=value` entries with `\` escaping
+/// `,` `=` and `\`. The key is an optional `4`/`6` (IP version), a type
+/// letter `L`/`R`/`D` and the source `[address:]port`; the value is the
+/// destination `host:port`, empty for `D`. For example
+/// `L8080=localhost:80,R9000=localhost:3000,4D1080`.
+///
+/// Entries that don't make sense, or that would clash with an earlier one,
+/// are skipped.
+pub fn parse_port_forwardings(list: &str) -> Vec<Forward> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let (mut key, mut value, mut in_value) = (String::new(), String::new(), false);
+    let mut chars = list.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ',' => {
+                entries.push((std::mem::take(&mut key), std::mem::take(&mut value)));
+                in_value = false;
+            }
+            '=' if !in_value => in_value = true,
+            c => {
+                let c = if c == '\\' {
+                    chars.next().unwrap_or(c)
+                } else {
+                    c
+                };
+                if in_value {
+                    value.push(c);
+                } else {
+                    key.push(c);
+                }
+            }
+        }
+    }
+    entries.push((key, value));
+
+    let mut forwards: Vec<Forward> = Vec::new();
+    for (key, value) in entries {
+        // The IP version prefix: Oxterm picks it from the address instead.
+        let key = key
+            .strip_prefix(['4', '6'])
+            .unwrap_or(&key);
+        let mut key_chars = key.chars();
+        let Some(kind) = key_chars.next().and_then(Kind::from_letter) else {
+            continue;
+        };
+        let destination = if kind == Kind::Dynamic { "" } else { value.as_str() };
+        let Ok(forward) = Forward::from_parts(kind, key_chars.as_str(), destination) else {
+            continue;
+        };
+        let mut with_it = forwards.clone();
+        with_it.push(forward);
+        if crate::forward::check_list(&with_it).is_ok() {
+            forwards = with_it;
+        }
+    }
+    forwards
 }
 
 /// Undo PuTTY's %-escaping of session names (`My%20server` -> `My server`).
@@ -310,6 +377,7 @@ mod tests {
 "UserName"="deploy"
 "Protocol"="ssh"
 "PublicKeyFile"="C:\\Users\\me\\.ssh\\web key.ppk"
+"PortForwardings"="L8080=localhost:80,4D1080,R0.0.0.0:9000=127.0.0.1:3000"
 "TerminalModes"="CS7=A,CS8=A"
 
 [HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\pi]
@@ -344,6 +412,16 @@ mod tests {
             Some(std::path::Path::new(r"C:\Users\me\.ssh\web key.ppk"))
         );
         assert!(web.problem().is_none());
+        let forwards: Vec<String> = web.forwards.iter().map(|f| f.to_string()).collect();
+        assert_eq!(
+            forwards,
+            [
+                "L 8080:localhost:80",
+                "D 1080",
+                "R 0.0.0.0:9000:127.0.0.1:3000"
+            ]
+        );
+        assert!(sessions[1].forwards.is_empty());
 
         // "user@host" in HostName, no protocol (= SSH), port 2222.
         let pi = &sessions[1];
@@ -380,6 +458,27 @@ mod tests {
     }
 
     #[test]
+    fn reads_putty_port_forwardings() {
+        let list = |text: &str| -> Vec<String> {
+            parse_port_forwardings(text)
+                .iter()
+                .map(|f| f.to_string())
+                .collect()
+        };
+        assert!(list("").is_empty());
+        assert_eq!(
+            list("6L[::1]:8080=[::1]:80,D1080="),
+            ["L [::1]:8080:[::1]:80", "D 1080"]
+        );
+        // Escaped characters, a broken entry and a clashing port are skipped
+        // without losing the rest.
+        assert_eq!(
+            list(r"L80\=x=h:80,Lnope=h:1,L2222=a:22,D2222,R9000=b:3000"),
+            ["L 2222:a:22", "R 9000:b:3000"]
+        );
+    }
+
+    #[test]
     fn imported_names_never_clash() {
         let s = PuttySession {
             name: "Web".into(),
@@ -388,6 +487,7 @@ mod tests {
             user: String::new(),
             protocol: "ssh".into(),
             key_file: None,
+            forwards: Vec::new(),
         };
         let mut config = Config::default();
         assert_eq!(s.to_saved("PuTTY", &config, &[]).name, "Web");

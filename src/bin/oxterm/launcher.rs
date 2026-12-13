@@ -6,10 +6,12 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Key, RichText};
 use oxterm::config::{ConfigStore, SavedSession, Settings};
+use oxterm::forward::{self, Forward, Kind};
 
 use crate::import::{ImportDialog, ImportOutcome};
 use crate::session::ConnectParams;
 use crate::theme;
+use crate::update::{self, Updater};
 
 /// The form column doesn't grow past this on wide windows.
 const MAX_FORM_WIDTH: f32 = 600.0;
@@ -27,6 +29,32 @@ struct Form {
     identity: String,
     name: String,
     folder: String,
+    forwards: Vec<ForwardRow>,
+}
+
+/// One port forward in the form, as typed.
+#[derive(Default, Clone)]
+struct ForwardRow {
+    kind: Kind,
+    /// `[address:]port`
+    source: String,
+    /// `host:port`; unused for dynamic forwards.
+    destination: String,
+}
+
+impl ForwardRow {
+    fn from_forward(f: &Forward) -> Self {
+        Self {
+            kind: f.kind,
+            source: f.source(),
+            destination: f.destination(),
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        self.source.trim().is_empty()
+            && (self.kind == Kind::Dynamic || self.destination.trim().is_empty())
+    }
 }
 
 impl Form {
@@ -42,6 +70,7 @@ impl Form {
                 .unwrap_or_default(),
             name: s.name.clone(),
             folder: s.folder.clone(),
+            forwards: s.forwards.iter().map(ForwardRow::from_forward).collect(),
         }
     }
 
@@ -57,6 +86,7 @@ impl Form {
                 .unwrap_or_default(),
             name: p.name.clone().unwrap_or_default(),
             folder: String::new(),
+            forwards: p.forwards.iter().map(ForwardRow::from_forward).collect(),
         }
     }
 
@@ -68,6 +98,26 @@ impl Form {
                 Ok(n) => Ok(n),
             },
         }
+    }
+
+    /// The port forwards. Rows left empty are ignored, so clicking "Add"
+    /// by mistake doesn't block saving.
+    fn forwards(&self) -> Result<Vec<Forward>, String> {
+        let mut forwards = Vec::new();
+        for (i, row) in self.forwards.iter().enumerate() {
+            if row.is_blank() {
+                continue;
+            }
+            let destination = match row.kind {
+                Kind::Dynamic => "",
+                _ => row.destination.as_str(),
+            };
+            let f = Forward::from_parts(row.kind, &row.source, destination)
+                .map_err(|e| format!("Port forward {}: {e}", i + 1))?;
+            forwards.push(f);
+        }
+        forward::check_list(&forwards)?;
+        Ok(forwards)
     }
 
     fn identity(&self) -> Option<PathBuf> {
@@ -91,6 +141,7 @@ impl Form {
             port: self.port()?,
             user: user.to_string(),
             identity: self.identity(),
+            forwards: self.forwards()?,
             name: (!name.is_empty()).then(|| name.to_string()),
         })
     }
@@ -117,6 +168,14 @@ impl Form {
         if let Some(id) = identity {
             parts.push(format!("-i {}", quote(&id.display().to_string())));
         }
+        if let Ok(forwards) = self.forwards() {
+            // `-L 8080:localhost:80`: the spec after the letter.
+            parts.extend(
+                forwards
+                    .iter()
+                    .map(|f| format!("-{} {}", f.kind.letter(), quote(&f.to_string()[2..]))),
+            );
+        }
         let user = self.user.trim();
         parts.push(if user.is_empty() {
             quote(host)
@@ -134,6 +193,7 @@ impl Form {
             port: self.port()?,
             user: self.user.trim().to_string(),
             identity: self.identity(),
+            forwards: self.forwards()?,
         };
         s.validate()?;
         Ok(s)
@@ -205,6 +265,7 @@ impl Launcher {
         ui: &mut egui::Ui,
         store: &mut ConfigStore,
         settings: &mut Settings,
+        updater: &mut Updater,
     ) -> (Option<ConnectParams>, bool) {
         let mut connect: Option<ConnectParams> = None;
         let mut settings_changed = false;
@@ -255,11 +316,12 @@ impl Launcher {
                                 theme::notice(ui, true, err);
                                 ui.add_space(10.0);
                             }
+                            updater.banner(ui);
                             if let Some(p) = self.form_ui(ui, store) {
                                 connect = Some(p);
                             }
                             ui.add_space(18.0);
-                            settings_changed = settings_ui(ui, store, settings);
+                            settings_changed = settings_ui(ui, store, settings, updater);
                         });
                     });
                 });
@@ -471,6 +533,9 @@ impl Launcher {
                 });
 
             ui.add_space(14.0);
+            self.forwards_ui(ui);
+
+            ui.add_space(14.0);
             theme::caption(ui, "Save as");
             ui.add_space(6.0);
             egui::Grid::new("save-as")
@@ -597,6 +662,104 @@ impl Launcher {
         None
     }
 
+    /// The "Port forwarding" part of the form: one row per forward.
+    fn forwards_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            theme::caption(ui, "Port forwarding");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+                if ui
+                    .add(theme::ghost_button(RichText::new("Add").size(12.5)))
+                    .on_hover_text("Add a port forward")
+                    .clicked()
+                {
+                    self.form.forwards.push(ForwardRow::default());
+                }
+            });
+        });
+        ui.add_space(4.0);
+        if self.form.forwards.is_empty() {
+            ui.label(
+                RichText::new(
+                    "None. Add one to reach a port through this server, e.g. a database or a web page that only the server can see.",
+                )
+                .size(12.0)
+                .color(theme::TEXT_FAINT),
+            );
+            return;
+        }
+
+        let mut remove = None;
+        for (i, row) in self.form.forwards.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("forward-kind", i))
+                    .selected_text(row.kind.label())
+                    .width(FORM_LABEL_WIDTH)
+                    .show_ui(ui, |ui| {
+                        for kind in Kind::ALL {
+                            ui.selectable_value(&mut row.kind, kind, kind.label())
+                                .on_hover_text(kind.help());
+                        }
+                    })
+                    .response
+                    .on_hover_text(row.kind.help());
+
+                let source_hint = match row.kind {
+                    Kind::Local => "8080",
+                    Kind::Remote => "9000",
+                    Kind::Dynamic => "1080",
+                };
+                let source_help = match row.kind {
+                    Kind::Remote => "Port to open on the server; or address:port, e.g. *:9000 to let other machines use it",
+                    _ => "Port to open on this PC; or address:port, e.g. *:8080 to let other machines use it",
+                };
+                text_field(ui, &mut row.source, source_hint, 92.0).on_hover_text(source_help);
+                ui.label(RichText::new("→").color(theme::TEXT_FAINT));
+
+                // Leave room for the remove button.
+                let width = (ui.available_width() - 34.0).max(110.0);
+                if row.kind == Kind::Dynamic {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(width, ui.spacing().interact_size.y),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().text(
+                        rect.left_center() + egui::vec2(9.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        "SOCKS proxy: any host the server can reach",
+                        egui::FontId::proportional(12.5),
+                        theme::TEXT_DIM,
+                    );
+                } else {
+                    let hint = match row.kind {
+                        Kind::Remote => "host:port from this PC, e.g. localhost:3000",
+                        _ => "host:port from the server, e.g. localhost:80",
+                    };
+                    text_field(ui, &mut row.destination, hint, width);
+                }
+
+                if ui
+                    .add(theme::ghost_button(
+                        RichText::new("×").size(16.0).color(theme::TEXT_DIM),
+                    ))
+                    .on_hover_text("Remove this forward")
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            self.form.forwards.remove(i);
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Forwards start with every connection. Hover over the type for help.")
+                .size(11.5)
+                .color(theme::TEXT_FAINT),
+        );
+    }
+
     fn save(&mut self, store: &mut ConfigStore) {
         let session = match self.form.session() {
             Ok(s) => s,
@@ -689,6 +852,11 @@ fn session_row(ui: &mut egui::Ui, s: &SavedSession, selected: bool) -> egui::Res
     if s.port != 22 {
         address.push_str(&format!(":{}", s.port));
     }
+    match s.forwards.len() {
+        0 => {}
+        1 => address.push_str("  · 1 forward"),
+        n => address.push_str(&format!("  · {n} forwards")),
+    }
     painter.text(
         rect.min + egui::vec2(14.0, 23.0),
         egui::Align2::LEFT_TOP,
@@ -751,7 +919,12 @@ fn command_preview(ui: &mut egui::Ui, form: &Form) -> bool {
 }
 
 /// The settings section. Returns `true` if a value changed.
-fn settings_ui(ui: &mut egui::Ui, store: &ConfigStore, settings: &mut Settings) -> bool {
+fn settings_ui(
+    ui: &mut egui::Ui,
+    store: &ConfigStore,
+    settings: &mut Settings,
+    updater: &mut Updater,
+) -> bool {
     let mut changed = false;
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -800,6 +973,12 @@ fn settings_ui(ui: &mut egui::Ui, store: &ConfigStore, settings: &mut Settings) 
                             )
                             .changed();
                         ui.end_row();
+
+                        if update::supported() {
+                            form_label(ui, "Updates");
+                            changed |= updater.settings_row(ui, &mut settings.check_updates);
+                            ui.end_row();
+                        }
                     });
                 ui.add_space(6.0);
                 let mode = if store.is_portable() {
@@ -829,6 +1008,7 @@ impl From<&SavedSession> for ConnectParams {
             port: s.port,
             user: s.user.clone(),
             identity: s.identity.clone(),
+            forwards: s.forwards.clone(),
             name: Some(s.name.clone()),
         }
     }
@@ -870,6 +1050,46 @@ mod tests {
             form("h", "", "", "/keys/lab.PPK").command().unwrap(),
             "oxterm-cli -i /keys/lab.PPK h"
         );
+    }
+
+    #[test]
+    fn forwards_in_the_form() {
+        let mut f = form("h", "", "ann", "");
+        f.forwards = vec![
+            ForwardRow {
+                kind: Kind::Local,
+                source: "8080".into(),
+                destination: "localhost:80".into(),
+            },
+            // Left empty: ignored.
+            ForwardRow::default(),
+            ForwardRow {
+                kind: Kind::Dynamic,
+                source: "1080".into(),
+                // Kept from before the type was changed: ignored.
+                destination: "old:1".into(),
+            },
+        ];
+        assert_eq!(
+            f.command().unwrap(),
+            "ssh -L 8080:localhost:80 -D 1080 ann@h"
+        );
+        let saved: Vec<String> = f
+            .params()
+            .unwrap()
+            .forwards
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        assert_eq!(saved, ["L 8080:localhost:80", "D 1080"]);
+
+        f.forwards[1] = ForwardRow {
+            kind: Kind::Remote,
+            source: "9000".into(),
+            destination: "nowhere".into(),
+        };
+        let error = f.params().unwrap_err();
+        assert!(error.starts_with("Port forward 2:"), "{error}");
     }
 
     #[test]

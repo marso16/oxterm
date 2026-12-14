@@ -104,6 +104,30 @@ const MAX_HIGHLIGHTS: usize = 400;
 /// Text on a highlighted match: dark, readable on amber and orange.
 const MATCH_TEXT: Color32 = Color32::from_rgb(0x14, 0x12, 0x10);
 
+/// A mouse-wheel event for a program that turned on mouse reporting: button
+/// 64 (up) or 65 (down) at the 0-based cell `col`, `row`. SGR format
+/// (`ESC [ < 64 ; col ; row M`) when the program asked for it, else the
+/// original X10 format, where positions are single bytes (UTF-8 encoded in
+/// UTF-8 mouse mode) and too-far cells are sent at the furthest position.
+fn wheel_report(up: bool, col: usize, row: usize, mode: TermMode) -> Vec<u8> {
+    let button = if up { 64 } else { 65 };
+    let (x, y) = (col + 1, row + 1);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        return format!("\x1b[<{button};{x};{y}M").into_bytes();
+    }
+    let mut out = b"\x1b[M".to_vec();
+    out.push(32 + button as u8);
+    for n in [x, y] {
+        if mode.contains(TermMode::UTF8_MOUSE) {
+            let c = char::from_u32((32 + n.min(2015)) as u32).unwrap_or(' ');
+            out.extend(c.to_string().as_bytes());
+        } else {
+            out.push((32 + n.min(223)) as u8);
+        }
+    }
+    out
+}
+
 /// Search for `text` literally: escape what regular expressions treat
 /// specially.
 fn escape_regex(text: &str) -> String {
@@ -475,8 +499,10 @@ impl TerminalView {
         origin: Pos2,
         actions: &mut Vec<Action>,
     ) {
-        // Wheel: scroll history, or send arrow keys in full-screen programs
-        // (less, vim, ...) like other terminals do.
+        // Wheel: programs that asked for mouse events (vim with mouse=a,
+        // htop, tmux, Claude Code...) get wheel events at the pointer. Other
+        // full-screen programs (less, man...) get arrow keys, like in other
+        // terminals; otherwise it scrolls the history.
         if response.hovered() {
             let lines = ui.input(|i| {
                 i.events
@@ -496,7 +522,19 @@ impl TerminalView {
             self.scroll_accum -= whole as f32;
             if whole != 0 {
                 let mode = *self.term.mode();
-                if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL)
+                let cell = response.hover_pos().map(|pos| {
+                    let rel = pos - origin;
+                    let col = ((rel.x / self.cell.x).max(0.0) as usize).min(self.cols - 1);
+                    let row = ((rel.y / self.cell.y).max(0.0) as usize).min(self.rows - 1);
+                    (col, row)
+                });
+                if mode.intersects(TermMode::MOUSE_MODE)
+                    && let Some((col, row)) = cell
+                {
+                    let one = wheel_report(whole > 0, col, row, mode);
+                    actions.push(Action::Send(one.repeat(whole.unsigned_abs() as usize)));
+                } else if mode.contains(TermMode::ALT_SCREEN)
+                    && mode.contains(TermMode::ALTERNATE_SCROLL)
                 {
                     let key = if whole > 0 { Key::Up } else { Key::Down };
                     let app_cursor = mode.contains(TermMode::APP_CURSOR);
@@ -1215,5 +1253,40 @@ mod search_tests {
         assert_eq!(escape_regex("(x)|[y]"), r"\(x\)\|\[y\]");
         assert_eq!(escape_regex("plain words"), "plain words");
         assert!(RegexSearch::new(&escape_regex(r"\d+ $HOME ~/x #1 a-b & {}")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    use super::*;
+
+    #[test]
+    fn wheel_reports() {
+        let sgr = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        assert_eq!(wheel_report(true, 0, 0, sgr), b"\x1b[<64;1;1M");
+        assert_eq!(wheel_report(false, 9, 4, sgr), b"\x1b[<65;10;5M");
+        let x10 = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(wheel_report(true, 9, 4, x10), b"\x1b[M`*%");
+        // Beyond column 223 X10 can't say where; the last position is sent.
+        assert_eq!(wheel_report(false, 400, 0, x10), b"\x1b[Ma\xff!");
+        let utf8 = x10 | TermMode::UTF8_MOUSE;
+        assert_eq!(
+            wheel_report(true, 299, 0, utf8),
+            [b"\x1b[M`".as_slice(), "\u{14c}".as_bytes(), b"!"].concat()
+        );
+    }
+
+    #[test]
+    fn programs_asking_for_the_mouse_get_wheel_events() {
+        let mut view = TerminalView::new(&Settings::default());
+        // Full screen with alternate scroll (as most programs start), then
+        // SGR mouse reporting turned on.
+        view.feed(b"\x1b[?1049h\x1b[?1007h\x1b[?1000h\x1b[?1006h");
+        let mode = *view.term.mode();
+        assert!(mode.intersects(TermMode::MOUSE_MODE));
+        assert!(mode.contains(TermMode::SGR_MOUSE));
+        // Turned off again: back to arrow keys.
+        view.feed(b"\x1b[?1000l");
+        assert!(!view.term.mode().intersects(TermMode::MOUSE_MODE));
     }
 }

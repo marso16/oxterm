@@ -334,6 +334,17 @@ pub struct Launcher {
     import: Option<ImportDialog>,
     hosts: Option<HostsDialog>,
     snippet_editor: Option<snippets::Editor>,
+    /// What the main area shows, picked in the sidebar menu.
+    page: Page,
+}
+
+/// The pages of the sidebar menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Page {
+    /// The connection form (new or saved session).
+    Connect,
+    Snippets,
+    Settings,
 }
 
 impl Launcher {
@@ -348,6 +359,7 @@ impl Launcher {
             import: None,
             hosts: None,
             snippet_editor: None,
+            page: Page::Connect,
         }
     }
 
@@ -362,6 +374,7 @@ impl Launcher {
     }
 
     fn select(&mut self, s: &SavedSession) {
+        self.page = Page::Connect;
         self.form = Form::from_session(s);
         self.editing = Some(s.name.clone());
         self.message = None;
@@ -369,6 +382,7 @@ impl Launcher {
     }
 
     fn new_session(&mut self) {
+        self.page = Page::Connect;
         self.form = Form::default();
         self.editing = None;
         self.message = None;
@@ -443,18 +457,34 @@ impl Launcher {
                                 ui.add_space(10.0);
                             }
                             updater.banner(ui);
-                            if let Some(p) = self.form_ui(ui, store) {
-                                connect = Some(p);
-                            }
-                            ui.add_space(18.0);
-                            let outcome = settings_ui(ui, store, settings, updater);
-                            settings_changed = outcome.changed;
-                            if outcome.open_hosts {
-                                self.hosts = Some(HostsDialog::new());
-                            }
-                            ui.add_space(12.0);
-                            if let Some(editor) = snippets_card(ui, store) {
-                                self.snippet_editor = Some(editor);
+                            match self.page {
+                                Page::Connect => {
+                                    if let Some(p) = self.form_ui(ui, store) {
+                                        connect = Some(p);
+                                    }
+                                }
+                                Page::Snippets => {
+                                    page_heading(
+                                        ui,
+                                        "Snippets",
+                                        "Saved commands. In a terminal, Ctrl+Shift+P types one.",
+                                    );
+                                    if let Some(editor) = snippets_card(ui, store) {
+                                        self.snippet_editor = Some(editor);
+                                    }
+                                }
+                                Page::Settings => {
+                                    page_heading(
+                                        ui,
+                                        "Settings",
+                                        "Changes are saved and take effect right away.",
+                                    );
+                                    let outcome = settings_ui(ui, store, settings, updater);
+                                    settings_changed = outcome.changed;
+                                    if outcome.open_hosts {
+                                        self.hosts = Some(HostsDialog::new());
+                                    }
+                                }
                             }
                         });
                     });
@@ -506,6 +536,29 @@ impl Launcher {
             );
         });
         ui.add_space(12.0);
+
+        // The menu: the connection form, snippets and settings.
+        let spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if nav_row(ui, "Connect", "", self.page == Page::Connect).clicked() {
+            self.page = Page::Connect;
+        }
+        let count = store.config().snippets.len();
+        let count = if count == 0 {
+            String::new()
+        } else {
+            count.to_string()
+        };
+        if nav_row(ui, "Snippets", &count, self.page == Page::Snippets).clicked() {
+            self.page = Page::Snippets;
+        }
+        if nav_row(ui, "Settings", "", self.page == Page::Settings).clicked() {
+            self.page = Page::Settings;
+        }
+        ui.spacing_mut().item_spacing.y = spacing;
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
 
         ui.add(
             egui::TextEdit::singleline(&mut self.filter)
@@ -565,7 +618,8 @@ impl Launcher {
                 list.sort_by_key(|s| s.name.to_lowercase());
                 let mut rows = |ui: &mut egui::Ui| {
                     for s in list.iter() {
-                        let selected = self
+                        let selected = self.page == Page::Connect
+                            && self
                             .editing
                             .as_deref()
                             .is_some_and(|n| n.eq_ignore_ascii_case(&s.name));
@@ -1187,8 +1241,7 @@ fn command_preview(ui: &mut egui::Ui, form: &Form) -> bool {
     false
 }
 
-/// The settings section. Returns `true` if a value changed.
-/// What the user did in the settings.
+/// What the user did on the settings page.
 struct SettingsOutcome {
     changed: bool,
     open_hosts: bool,
@@ -1204,10 +1257,7 @@ fn settings_ui(
     let mut open_hosts = false;
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        egui::CollapsingHeader::new(RichText::new("Settings").strong().color(theme::TEXT))
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.add_space(6.0);
+        {
                 egui::Grid::new("settings")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
@@ -1290,7 +1340,7 @@ fn settings_ui(
                         .size(11.5)
                         .color(theme::TEXT_FAINT),
                 );
-            });
+        }
     });
     SettingsOutcome {
         changed,
@@ -1364,19 +1414,64 @@ fn font_picker(ui: &mut egui::Ui, current: &mut String) -> bool {
     changed
 }
 
-/// The snippets card below the settings. Returns an editor to open.
+/// The snippets page. Returns an editor to open.
 fn snippets_card(ui: &mut egui::Ui, store: &mut ConfigStore) -> Option<snippets::Editor> {
     let mut open = None;
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        egui::CollapsingHeader::new(RichText::new("Snippets").strong().color(theme::TEXT))
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.add_space(6.0);
-                open = snippets::manager_ui(ui, store);
-            });
+        open = snippets::manager_ui(ui, store);
     });
     open
+}
+
+/// The title of a page in the main area, with a line under it.
+fn page_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.label(
+        RichText::new(title)
+            .size(20.0)
+            .strong()
+            .color(theme::TEXT_STRONG),
+    );
+    ui.label(RichText::new(subtitle).color(theme::TEXT_DIM));
+    ui.add_space(14.0);
+}
+
+/// One entry of the menu at the top of the sidebar.
+fn nav_row(ui: &mut egui::Ui, label: &str, hint: &str, selected: bool) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect, theme::RADIUS, theme::ACCENT_SOFT);
+        let bar = egui::Rect::from_min_size(
+            rect.min + egui::vec2(0.0, 8.0),
+            egui::vec2(3.0, rect.height() - 16.0),
+        );
+        painter.rect_filled(bar, 2.0, theme::ACCENT);
+    } else if response.hovered() {
+        painter.rect_filled(rect, theme::RADIUS, theme::RAISED);
+    }
+    painter.text(
+        rect.left_center() + egui::vec2(14.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        if selected {
+            theme::TEXT_STRONG
+        } else {
+            theme::TEXT
+        },
+    );
+    if !hint.is_empty() {
+        painter.text(
+            rect.right_center() - egui::vec2(10.0, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            hint,
+            egui::FontId::proportional(11.5),
+            theme::TEXT_FAINT,
+        );
+    }
+    response
 }
 
 impl From<&SavedSession> for ConnectParams {

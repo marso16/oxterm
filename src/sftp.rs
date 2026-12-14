@@ -159,7 +159,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sftp<S> {
     // ------------------------------------------------------------ packets
 
     async fn read_packet(&mut self) -> Result<(u8, Vec<u8>)> {
-        let len = self.io.read_u32().await.context("the file transfer channel closed")?;
+        let len = self
+            .io
+            .read_u32()
+            .await
+            .context("the file transfer channel closed")?;
         if len == 0 || len > MAX_PACKET {
             bail!("bad SFTP packet length {len}");
         }
@@ -282,7 +286,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sftp<S> {
     }
 
     pub async fn remove(&mut self, path: &str) -> Result<()> {
-        self.call_status(REMOVE, &string_body(path.as_bytes())).await
+        self.call_status(REMOVE, &string_body(path.as_bytes()))
+            .await
     }
 
     /// Remove an empty folder.
@@ -366,7 +371,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sftp<S> {
     /// Copy `remote` to the local file `local`. It's written to
     /// `local` + ".part" first and renamed when complete, so a cancelled or
     /// failed copy never leaves a half-written file under the real name.
-    pub async fn download(&mut self, remote: &str, local: &Path, progress: &Progress) -> Result<()> {
+    pub async fn download(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        progress: &Progress,
+    ) -> Result<()> {
         if let Ok(attrs) = self.stat(remote).await
             && let Some(size) = attrs.size
         {
@@ -426,7 +436,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sftp<S> {
                     let got = data.len() as u32;
                     let at = offset + u64::from(got);
                     if got > 0 && got < asked && eof_at.is_none_or(|e| at < e) {
-                        let id = self.send(READ, &read_body(&handle, at, asked - got)).await?;
+                        let id = self
+                            .send(READ, &read_body(&handle, at, asked - got))
+                            .await?;
                         pending.insert(id, (at, asked - got));
                     }
                 }
@@ -758,7 +770,9 @@ mod tests {
         // Download, with short reads along the way.
         let local = dir.path().join("copy.bin");
         let progress = Progress::default();
-        sftp.download("remote.bin", &local, &progress).await.unwrap();
+        sftp.download("remote.bin", &local, &progress)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&local).unwrap(), original);
         assert_eq!(progress.done.load(Ordering::Relaxed), original.len() as u64);
         assert!(!dir.path().join("copy.bin.part").exists());
@@ -766,7 +780,10 @@ mod tests {
         // Upload it back under another name, then list.
         let progress = Progress::default();
         sftp.upload(&local, "again.bin", &progress).await.unwrap();
-        assert_eq!(progress.total.load(Ordering::Relaxed), original.len() as u64);
+        assert_eq!(
+            progress.total.load(Ordering::Relaxed),
+            original.len() as u64
+        );
         let back = dir.path().join("back.bin");
         sftp.download("again.bin", &back, &Progress::default())
             .await

@@ -158,21 +158,27 @@ impl HostsDialog {
         };
         let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         let mut answer = None;
-        theme::modal(ctx, "known-hosts-confirm", "Remove host key", theme::AMBER, |ui| {
-            ui.label(format!(
+        theme::modal(
+            ctx,
+            "known-hosts-confirm",
+            "Remove host key",
+            theme::AMBER,
+            |ui| {
+                ui.label(format!(
                 "Stop trusting the {} key of {}? The next connection will ask whether to trust the key the server offers.",
                 entry.key_type, entry.hosts
             ));
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.add(theme::danger_button("Remove")).clicked() || enter {
-                    answer = Some(true);
-                }
-                if ui.add(theme::secondary_button("Cancel")).clicked() || escape {
-                    answer = Some(false);
-                }
-            });
-        });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(theme::danger_button("Remove")).clicked() || enter {
+                        answer = Some(true);
+                    }
+                    if ui.add(theme::secondary_button("Cancel")).clicked() || escape {
+                        answer = Some(false);
+                    }
+                });
+            },
+        );
         match answer {
             Some(true) => {
                 self.confirm = None;

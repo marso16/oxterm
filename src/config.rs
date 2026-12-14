@@ -21,6 +21,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::forward::{self, Forward};
+use crate::jump::Jump;
 use crate::serial::SerialConfig;
 
 pub const PORTABLE_FILE_NAME: &str = "oxterm.toml";
@@ -175,6 +176,10 @@ pub struct SavedSession {
     pub user: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<PathBuf>,
+    /// Reach the server through this SSH server first (OpenSSH's
+    /// `ProxyJump`), e.g. `jump = "ann@bastion.example.com"`. SSH only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump: Option<Jump>,
     /// Port forwards started with every connection, written like OpenSSH's
     /// options: `forwards = ["L 8080:localhost:80", "D 1080"]`. See
     /// [`crate::forward`].
@@ -409,6 +414,7 @@ mod tests {
             protocol: Protocol::Ssh,
             serial: None,
             on_login: String::new(),
+            jump: None,
         }
     }
 
@@ -590,6 +596,20 @@ mod tests {
         ssh.on_login = "cd /srv".into();
         let text = toml::to_string(&ssh).unwrap();
         assert!(!text.contains("protocol"), "{text}");
+        assert!(!text.contains("jump"), "{text}");
+    }
+
+    #[test]
+    fn jump_host_round_trips() {
+        let mut s = session("inner");
+        s.jump = Some("ann@bastion:2222".parse().unwrap());
+        let text = toml::to_string(&s).unwrap();
+        assert!(text.contains("jump = \"ann@bastion:2222\""), "{text}");
+        let back: SavedSession = toml::from_str(&text).unwrap();
+        assert_eq!(back, s);
+        // A broken value is an error, not silently dropped.
+        let broken = text.replace("ann@bastion:2222", "bastion:http");
+        assert!(toml::from_str::<SavedSession>(&broken).is_err());
     }
 
     #[test]

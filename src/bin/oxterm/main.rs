@@ -86,6 +86,7 @@ fn start_params(store: &ConfigStore) -> Result<Option<ConnectParams>, String> {
         port: cli.port,
         user,
         identity: cli.identity,
+        jump: None,
         forwards: Vec::new(),
         name: None,
         protocol: oxterm::config::Protocol::Ssh,

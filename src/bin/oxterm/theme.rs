@@ -40,7 +40,6 @@ pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xc4, 0x6d);
 pub const RED: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
 pub const BLUE: Color32 = Color32::from_rgb(0x6f, 0xb8, 0xff);
 
-
 pub const RADIUS: u8 = 6;
 
 // ---------------------------------------------------------------- applying
@@ -143,7 +142,10 @@ const MONO_FONTS: [(&str, &[&str]); 10] = [
     ("Consolas", &["consola.ttf"]),
     ("Lucida Console", &["lucon.ttf"]),
     ("Courier New", &["cour.ttf"]),
-    ("JetBrains Mono", &["JetBrainsMono-Regular.ttf", "JetBrainsMono[wght].ttf"]),
+    (
+        "JetBrains Mono",
+        &["JetBrainsMono-Regular.ttf", "JetBrainsMono[wght].ttf"],
+    ),
     ("Fira Code", &["FiraCode-Regular.ttf", "FiraCode[wght].ttf"]),
     ("Source Code Pro", &["SourceCodePro-Regular.ttf"]),
     ("Hack", &["Hack-Regular.ttf"]),

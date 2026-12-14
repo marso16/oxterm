@@ -285,7 +285,9 @@ pub fn manager_ui(ui: &mut egui::Ui, store: &mut ConfigStore) -> Option<Editor> 
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(theme::ghost_button(RichText::new("Delete").color(theme::RED)))
+                    .add(theme::ghost_button(
+                        RichText::new("Delete").color(theme::RED),
+                    ))
                     .clicked()
                 {
                     remove = Some(snippet.clone());

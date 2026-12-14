@@ -5,9 +5,10 @@ use std::sync::mpsc as std_mpsc;
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{self, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
@@ -19,6 +20,7 @@ use oxterm::config::Settings;
 use oxterm::input::{self, Key, Mods};
 use oxterm::links;
 
+use crate::theme;
 
 /// Space between the window edge and the character grid.
 const PADDING: f32 = 10.0;
@@ -76,6 +78,43 @@ pub struct TerminalView {
     /// The link under the mouse while Ctrl is held.
     hovered_link: Option<Link>,
     scheme: &'static palette::Scheme,
+    /// The search bar, while open (Ctrl+Shift+F).
+    search: Option<Search>,
+    /// Where the search bar was drawn last.
+    search_rect: Option<Rect>,
+}
+
+/// Searching the output, scrollback included, for plain text. Lowercase
+/// text matches either case; text with a capital letter matches exactly.
+struct Search {
+    query: String,
+    /// Built from `query`; `None` while it's empty.
+    regex: Option<RegexSearch>,
+    /// The match last jumped to.
+    current: Option<Match>,
+    /// The text appears nowhere in the output.
+    not_found: bool,
+    /// Give the text field the keyboard on the next frame.
+    focus: bool,
+}
+
+/// At most this many matches are highlighted on screen at once.
+const MAX_HIGHLIGHTS: usize = 400;
+
+/// Text on a highlighted match: dark, readable on amber and orange.
+const MATCH_TEXT: Color32 = Color32::from_rgb(0x14, 0x12, 0x10);
+
+/// Search for `text` literally: escape what regular expressions treat
+/// specially.
+fn escape_regex(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl TerminalView {
@@ -98,6 +137,30 @@ impl TerminalView {
             scroll_accum: 0.0,
             hovered_link: None,
             scheme: palette::named(&settings.color_scheme),
+            search: None,
+            search_rect: None,
+        }
+    }
+
+    /// Whether `pos` is on the search bar (clicks there aren't the
+    /// terminal's).
+    pub fn over_search_bar(&self, pos: Pos2) -> bool {
+        self.search.is_some() && self.search_rect.is_some_and(|r| r.contains(pos))
+    }
+
+    /// Open the search bar, or give it the keyboard if it's open.
+    pub fn open_search(&mut self) {
+        match &mut self.search {
+            Some(search) => search.focus = true,
+            None => {
+                self.search = Some(Search {
+                    query: String::new(),
+                    regex: None,
+                    current: None,
+                    not_found: false,
+                    focus: true,
+                })
+            }
         }
     }
 
@@ -169,8 +232,160 @@ impl TerminalView {
         } else if response.hovered() {
             ui.set_cursor_icon(CursorIcon::Text);
         }
-        self.paint(ui, rect, grid_origin, &font, focused);
+        let matches = self.visible_matches();
+        self.paint(ui, rect, grid_origin, &font, focused, &matches);
+        self.search_bar(ui, rect);
         actions
+    }
+
+    // --------------------------------------------------------------- search
+
+    /// The search text changed: start over from the bottom of the screen.
+    fn search_changed(&mut self) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        search.current = None;
+        search.not_found = false;
+        search.regex = match search.query.is_empty() {
+            true => None,
+            false => RegexSearch::new(&escape_regex(&search.query)).ok(),
+        };
+        if search.regex.is_some() {
+            self.search_step(Direction::Left);
+        }
+    }
+
+    /// Jump to the next match: `Left` is older (up), `Right` newer (down).
+    /// Wraps around at either end of the scrollback.
+    fn search_step(&mut self, direction: Direction) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let Some(regex) = search.regex.as_mut() else {
+            return;
+        };
+        let origin = match (&search.current, direction) {
+            (Some(m), Direction::Left) => m.start().sub(&self.term, Boundary::None, 1),
+            (Some(m), Direction::Right) => m.end().add(&self.term, Boundary::None, 1),
+            // The first search starts at the bottom of what's on screen.
+            (None, _) => {
+                let offset = self.term.grid().display_offset() as i32;
+                Point::new(
+                    Line(self.rows as i32 - 1 - offset),
+                    Column(self.cols.saturating_sub(1)),
+                )
+            }
+        };
+        let side = match direction {
+            Direction::Left => Side::Right,
+            Direction::Right => Side::Left,
+        };
+        let found = self.term.search_next(regex, origin, direction, side, None);
+        search.not_found = found.is_none();
+        if let Some(m) = &found {
+            self.term.scroll_to_point(*m.start());
+        }
+        search.current = found;
+    }
+
+    /// The matches on screen, to highlight.
+    fn visible_matches(&mut self) -> Vec<Match> {
+        let Some(regex) = self.search.as_mut().and_then(|s| s.regex.as_mut()) else {
+            return Vec::new();
+        };
+        let offset = self.term.grid().display_offset() as i32;
+        let start = Point::new(Line(-offset), Column(0));
+        let end = Point::new(
+            Line(self.rows as i32 - 1 - offset),
+            Column(self.cols.saturating_sub(1)),
+        );
+        RegexIter::new(start, end, Direction::Right, &self.term, regex)
+            .take(MAX_HIGHLIGHTS)
+            .collect()
+    }
+
+    /// The search bar in the top right corner of the terminal: Enter finds
+    /// older matches, Shift+Enter newer ones, Esc closes it.
+    fn search_bar(&mut self, ui: &egui::Ui, rect: Rect) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let (mut changed, mut step, mut close) = (false, None, false);
+        let area = egui::Area::new(ui.id().with("terminal-search"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(rect.right_top() + Vec2::new(-14.0, 8.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut search.query)
+                                .hint_text("Find in output")
+                                .desired_width(190.0),
+                        );
+                        if search.focus {
+                            edit.request_focus();
+                            search.focus = false;
+                        }
+                        changed = edit.changed();
+                        // A single-line field gives up the keyboard on Enter
+                        // and Esc; take it back for Enter.
+                        if edit.lost_focus() {
+                            let (enter, escape, shift) = ui.input(|i| {
+                                (
+                                    i.key_pressed(egui::Key::Enter),
+                                    i.key_pressed(egui::Key::Escape),
+                                    i.modifiers.shift,
+                                )
+                            });
+                            if enter {
+                                step = Some(if shift {
+                                    Direction::Right
+                                } else {
+                                    Direction::Left
+                                });
+                                edit.request_focus();
+                            } else if escape {
+                                close = true;
+                            }
+                        }
+                        if search.not_found && !search.query.is_empty() {
+                            ui.colored_label(theme::RED, "No matches");
+                        }
+                        let found = search.regex.is_some();
+                        if ui
+                            .add_enabled(found, egui::Button::new("Previous").small())
+                            .on_hover_text("Older match (Enter)")
+                            .clicked()
+                        {
+                            step = Some(Direction::Left);
+                        }
+                        if ui
+                            .add_enabled(found, egui::Button::new("Next").small())
+                            .on_hover_text("Newer match (Shift+Enter)")
+                            .clicked()
+                        {
+                            step = Some(Direction::Right);
+                        }
+                        if ui
+                            .add(egui::Button::new("Close").small())
+                            .on_hover_text("Esc")
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        self.search_rect = Some(area.response.rect);
+        if close {
+            self.search = None;
+        } else if changed {
+            self.search_changed();
+        } else if let Some(direction) = step {
+            self.search_step(direction);
+        }
     }
 
     // ---------------------------------------------------------------- input
@@ -493,7 +708,16 @@ impl TerminalView {
 
     // -------------------------------------------------------------- drawing
 
-    fn paint(&self, ui: &egui::Ui, rect: Rect, origin: Pos2, font: &FontId, focused: bool) {
+    fn paint(
+        &self,
+        ui: &egui::Ui,
+        rect: Rect,
+        origin: Pos2,
+        font: &FontId,
+        focused: bool,
+        matches: &[Match],
+    ) {
+        let current = self.search.as_ref().and_then(|s| s.current.as_ref());
         let painter = ui.painter_at(rect);
         let default_bg = self.resolve(Color::Named(NamedColor::Background));
         painter.rect_filled(rect, 0.0, default_bg);
@@ -528,6 +752,15 @@ impl TerminalView {
             }
             if selection.is_some_and(|s| s.contains(indexed.point)) {
                 bg = palette::color32(self.scheme.selection);
+            }
+            if let Some(m) = matches.iter().find(|m| m.contains(&indexed.point)) {
+                // The match jumped to in the accent colour, others in amber.
+                bg = if current == Some(m) {
+                    theme::ACCENT
+                } else {
+                    theme::AMBER
+                };
+                fg = MATCH_TEXT;
             }
             let is_cursor = focused
                 && cursor.shape == CursorShape::Block
@@ -914,5 +1147,73 @@ pub mod palette {
             unique.dedup();
             assert_eq!(names, unique);
         }
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    fn view_with(text: &str) -> TerminalView {
+        let mut view = TerminalView::new(&Settings::default());
+        view.feed(text.as_bytes());
+        view
+    }
+
+    fn find(view: &mut TerminalView, query: &str) -> Option<Match> {
+        view.open_search();
+        view.search.as_mut().unwrap().query = query.into();
+        view.search_changed();
+        view.search.as_ref().unwrap().current.clone()
+    }
+
+    #[test]
+    fn finds_plain_text_in_the_scrollback() {
+        let mut text = String::from("needle (1) a.b here\r\n");
+        for i in 0..100 {
+            text += &format!("line {i}\r\n");
+        }
+        let mut view = view_with(&text);
+
+        // Regex characters are taken literally.
+        let m = find(&mut view, "needle (1)").expect("found in the scrollback");
+        assert_eq!(m.start().column, Column(0));
+        assert!(m.start().line < Line(0), "above the screen");
+        assert!(view.term.grid().display_offset() > 0, "scrolled to it");
+        assert!(find(&mut view, "a.b").is_some());
+        assert!(find(&mut view, "a+b").is_none());
+        assert!(view.search.as_ref().unwrap().not_found);
+
+        // Lowercase matches any case; a capital letter makes it exact.
+        assert!(find(&mut view, "NEEDLE").is_none());
+        assert!(find(&mut view, "Needle").is_none());
+        assert!(find(&mut view, "needle").is_some());
+    }
+
+    #[test]
+    fn steps_through_matches_and_wraps() {
+        let mut view = view_with("x one\r\nx two\r\nx three\r\n");
+        let newest = find(&mut view, "x ").unwrap();
+        view.search_step(Direction::Left);
+        let middle = view.search.as_ref().unwrap().current.clone().unwrap();
+        assert!(middle.start().line < newest.start().line, "Enter goes up");
+        view.search_step(Direction::Left);
+        view.search_step(Direction::Left);
+        let wrapped = view.search.as_ref().unwrap().current.clone().unwrap();
+        assert_eq!(wrapped, newest, "past the oldest, back to the newest");
+        view.search_step(Direction::Right);
+        let oldest = view.search.as_ref().unwrap().current.clone().unwrap();
+        assert!(
+            oldest.start().line < middle.start().line,
+            "and down wraps too"
+        );
+    }
+
+    #[test]
+    fn escapes_regex_characters() {
+        assert_eq!(escape_regex("a.b"), r"a\.b");
+        assert_eq!(escape_regex("(x)|[y]"), r"\(x\)\|\[y\]");
+        assert_eq!(escape_regex("plain words"), "plain words");
+        assert!(RegexSearch::new(&escape_regex(r"\d+ $HOME ~/x #1 a-b & {}")).is_ok());
     }
 }

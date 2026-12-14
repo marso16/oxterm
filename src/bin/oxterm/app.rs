@@ -16,8 +16,8 @@ use crate::launcher::Launcher;
 use crate::session::{
     CloseReason, ConnectParams, FromServer, PromptKind, PromptRequest, Session, ToServer,
 };
-use crate::terminal::{Action, TerminalView};
 use crate::snippets::{Picked, Picker};
+use crate::terminal::{Action, TerminalView};
 use crate::theme;
 use crate::update::{self, Updater};
 use oxterm::config::Protocol;
@@ -87,11 +87,13 @@ enum Shortcut {
     Previous,
     Files,
     Snippets,
+    Find,
 }
 
 impl Shortcut {
     /// Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab and Ctrl+Shift+Tab; Ctrl+Shift+E
-    /// for the file browser and Ctrl+Shift+P for snippets. Without Shift
+    /// for the file browser, Ctrl+Shift+P for snippets and Ctrl+Shift+F to
+    /// search the terminal's output. Without Shift
     /// these keys still go to the shell (Ctrl+W deletes a word).
     fn from_event(event: &egui::Event) -> Option<Self> {
         let egui::Event::Key {
@@ -111,6 +113,7 @@ impl Shortcut {
             Key::W if m.shift => Some(Self::Close),
             Key::E if m.shift => Some(Self::Files),
             Key::P if m.shift => Some(Self::Snippets),
+            Key::F if m.shift => Some(Self::Find),
             Key::Tab if m.shift => Some(Self::Previous),
             Key::Tab => Some(Self::Next),
             _ => None,
@@ -348,6 +351,11 @@ impl OxtermApp {
                 Shortcut::Previous => self.cycle(false),
                 Shortcut::Files => self.apply(TabAction::Files, ctx),
                 Shortcut::Snippets => self.apply(TabAction::Snippets, ctx),
+                Shortcut::Find => {
+                    if let Some(term) = self.tabs[self.active].terminal() {
+                        term.view.open_search();
+                    }
+                }
             }
         }
     }
@@ -824,12 +832,8 @@ impl eframe::App for OxtermApp {
         let title = match &mut tab.content {
             TabContent::Launcher(launcher) => {
                 enable_paste_in_text_fields(&ctx);
-                let (connect, settings_changed) = launcher.show(
-                    ui,
-                    &mut self.store,
-                    &mut self.settings,
-                    &mut self.updater,
-                );
+                let (connect, settings_changed) =
+                    launcher.show(ui, &mut self.store, &mut self.settings, &mut self.updater);
                 changed = settings_changed;
                 if let Some(params) = connect {
                     replace = Some(TabContent::Terminal(Box::new(TerminalScreen::start(
@@ -1187,10 +1191,9 @@ impl TerminalScreen {
         // Clicking the terminal takes the keyboard back from text fields.
         let clicked_terminal = ui.input(|i| {
             i.pointer.primary_pressed()
-                && i
-                    .pointer
-                    .interact_pos()
-                    .is_some_and(|p| panel.response.rect.contains(p))
+                && i.pointer.interact_pos().is_some_and(|p| {
+                    panel.response.rect.contains(p) && !self.view.over_search_bar(p)
+                })
         });
         if clicked_terminal && text_field {
             ctx.memory_mut(|m| {

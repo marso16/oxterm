@@ -17,6 +17,7 @@ use eframe::egui;
 use anyhow::Result;
 use oxterm::config::Protocol;
 use oxterm::forward::{self, Forward, RemoteTable};
+use oxterm::jump::Jump;
 use oxterm::prompt::Prompter;
 use oxterm::serial::{self, SerialConfig};
 use oxterm::ssh::{self, SharedPrompter};
@@ -37,6 +38,8 @@ pub struct ConnectParams {
     pub port: u16,
     pub user: String,
     pub identity: Option<PathBuf>,
+    /// Go through this SSH server first. SSH only.
+    pub jump: Option<Jump>,
     /// Port forwards to start once logged in.
     pub forwards: Vec<Forward>,
     /// Serial settings, for serial sessions.
@@ -61,7 +64,10 @@ impl ConnectParams {
 /// UI -> network.
 pub enum ToServer {
     Input(Vec<u8>),
-    Resize { cols: u16, rows: u16 },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
     /// Start a file transfer (SFTP) session on the same connection; the
     /// answer is `FromServer::Files`. SSH only.
     OpenFiles,
@@ -237,11 +243,28 @@ async fn login(
 ) -> Result<Handle<ssh::Client>> {
     let prompter: SharedPrompter = Arc::new(GuiPrompter { ui: ui.clone() });
 
-    ui.send(FromServer::Status(format!(
-        "Connecting to {}:{}…",
-        params.host, params.port
-    )));
-    let mut session = ssh::connect(&params.host, params.port, prompter.clone(), remote).await?;
+    let mut session = match &params.jump {
+        None => {
+            ui.send(FromServer::Status(format!(
+                "Connecting to {}:{}…",
+                params.host, params.port
+            )));
+            ssh::connect(&params.host, params.port, prompter.clone(), remote).await?
+        }
+        Some(jump) => {
+            ui.send(FromServer::Status(format!(
+                "Connecting to the jump host {}…",
+                jump.label()
+            )));
+            let via =
+                ssh::login_jump(jump, &params.user, params.identity.as_deref(), &prompter).await?;
+            ui.send(FromServer::Status(format!(
+                "Connecting to {}:{} through {}…",
+                params.host, params.port, jump.host
+            )));
+            ssh::connect_via(via, &params.host, params.port, prompter.clone(), remote).await?
+        }
+    };
 
     let user = if params.user.is_empty() {
         ssh::ask_login_name(&prompter, &params.host).await?
@@ -373,7 +396,10 @@ fn login_keystrokes(on_login: &str) -> Option<Vec<u8>> {
     if on_login.trim().is_empty() {
         return None;
     }
-    let mut text = on_login.trim_end().replace("\r\n", "\n").replace('\n', "\r");
+    let mut text = on_login
+        .trim_end()
+        .replace("\r\n", "\n")
+        .replace('\n', "\r");
     text.push('\r');
     Some(text.into_bytes())
 }

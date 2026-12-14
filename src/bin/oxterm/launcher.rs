@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Key, RichText};
 use oxterm::config::{ConfigStore, Protocol, SavedSession, Settings};
 use oxterm::forward::{self, Forward, Kind};
+use oxterm::jump::Jump;
 use oxterm::serial::{Flow, Parity, SerialConfig, StopBits};
 
 use crate::hosts::HostsDialog;
@@ -33,6 +34,8 @@ struct Form {
     port: String,
     user: String,
     identity: String,
+    /// `[user@]host[:port]`, as typed; empty for none.
+    jump: String,
     name: String,
     folder: String,
     forwards: Vec<ForwardRow>,
@@ -84,6 +87,7 @@ impl Form {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            jump: s.jump.as_ref().map(|j| j.to_string()).unwrap_or_default(),
             name: s.name.clone(),
             folder: s.folder.clone(),
             forwards: s.forwards.iter().map(ForwardRow::from_forward).collect(),
@@ -109,6 +113,7 @@ impl Form {
                 .as_ref()
                 .map(|i| i.display().to_string())
                 .unwrap_or_default(),
+            jump: p.jump.as_ref().map(|j| j.to_string()).unwrap_or_default(),
             name: p.name.clone().unwrap_or_default(),
             folder: String::new(),
             forwards: p.forwards.iter().map(ForwardRow::from_forward).collect(),
@@ -185,6 +190,15 @@ impl Form {
         (!id.is_empty()).then(|| PathBuf::from(id))
     }
 
+    /// The jump host, if one is filled in. SSH only.
+    fn jump(&self) -> Result<Option<Jump>, String> {
+        let text = self.jump.trim();
+        if self.protocol != Protocol::Ssh || text.is_empty() {
+            return Ok(None);
+        }
+        text.parse().map(Some)
+    }
+
     /// The user name; only SSH asks for one up front.
     fn user(&self) -> String {
         match self.protocol {
@@ -216,6 +230,7 @@ impl Form {
             // An empty user is asked for when connecting ("login as:").
             user: self.user(),
             identity: self.identity(),
+            jump: self.jump()?,
             forwards: self.forwards()?,
             serial: if serial {
                 Some(self.serial_config()?)
@@ -282,6 +297,9 @@ impl Form {
         if let Some(id) = identity {
             parts.push(format!("-i {}", quote(&id.display().to_string())));
         }
+        if let Ok(Some(jump)) = self.jump() {
+            parts.push(format!("-J {}", quote(&jump.to_string())));
+        }
         if let Ok(forwards) = self.forwards() {
             // `-L 8080:localhost:80`: the spec after the letter.
             parts.extend(
@@ -309,6 +327,7 @@ impl Form {
             port: if serial { 22 } else { self.port()? },
             user: self.user(),
             identity: self.identity(),
+            jump: self.jump()?,
             forwards: self.forwards()?,
             serial: if serial {
                 Some(self.serial_config()?)
@@ -581,7 +600,7 @@ impl Launcher {
                 }
                 if ui
                     .add(theme::ghost_button(RichText::new("Import").size(12.5)))
-                    .on_hover_text("Import sessions from PuTTY")
+                    .on_hover_text("Import sessions from PuTTY or ~/.ssh/config")
                     .clicked()
                 {
                     self.import = Some(ImportDialog::new(store));
@@ -594,7 +613,7 @@ impl Launcher {
         if sessions.is_empty() {
             ui.add_space(8.0);
             ui.label(
-                RichText::new("No saved sessions yet.\nFill in the form, name it and click Save — or import them from PuTTY.")
+                RichText::new("No saved sessions yet.\nFill in the form, name it and click Save — or import them from PuTTY or OpenSSH.")
                     .color(theme::TEXT_DIM),
             );
             return None;
@@ -620,9 +639,9 @@ impl Launcher {
                     for s in list.iter() {
                         let selected = self.page == Page::Connect
                             && self
-                            .editing
-                            .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&s.name));
+                                .editing
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&s.name));
                         let row =
                             session_row(ui, s, selected).on_hover_text("Double-click to connect");
                         if row.double_clicked() {
@@ -755,6 +774,19 @@ impl Launcher {
                                 self.form.identity = path.display().to_string();
                             }
                         });
+                        ui.end_row();
+
+                        form_label(ui, "Jump host");
+                        text_field(
+                            ui,
+                            &mut self.form.jump,
+                            "optional; e.g. ann@bastion.example.com",
+                            field_width,
+                        )
+                        .on_hover_text(
+                            "Reach the server through this SSH server first, like ssh -J. \
+                             Written [user@]host[:port]; without a user, the one above is used.",
+                        );
                         ui.end_row();
                     }
 
@@ -909,10 +941,16 @@ impl Launcher {
         let line = text_field(
             ui,
             &mut self.form.host,
-            if cfg!(windows) { "e.g. COM3" } else { "e.g. /dev/ttyUSB0" },
+            if cfg!(windows) {
+                "e.g. COM3"
+            } else {
+                "e.g. /dev/ttyUSB0"
+            },
             field_width.min(200.0),
         )
-        .on_hover_text("On Windows, Device Manager lists the COM ports under \"Ports (COM & LPT)\".");
+        .on_hover_text(
+            "On Windows, Device Manager lists the COM ports under \"Ports (COM & LPT)\".",
+        );
         if self.focus_host {
             line.request_focus();
             self.focus_host = false;
@@ -1175,6 +1213,11 @@ fn session_row(ui: &mut egui::Ui, s: &SavedSession, selected: bool) -> egui::Res
     if s.protocol == Protocol::Ssh && s.port != 22 {
         address.push_str(&format!(":{}", s.port));
     }
+    if let Some(jump) = &s.jump
+        && s.protocol == Protocol::Ssh
+    {
+        address.push_str(&format!("  · via {}", jump.host));
+    }
     match s.forwards.len() {
         0 => {}
         1 => address.push_str("  · 1 forward"),
@@ -1258,88 +1301,86 @@ fn settings_ui(
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         {
-                egui::Grid::new("settings")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        form_label(ui, "Font size");
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut settings.font_size,
-                                    Settings::MIN_FONT_SIZE..=Settings::MAX_FONT_SIZE,
-                                )
-                                .step_by(1.0),
+            egui::Grid::new("settings")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    form_label(ui, "Font size");
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(
+                                &mut settings.font_size,
+                                Settings::MIN_FONT_SIZE..=Settings::MAX_FONT_SIZE,
                             )
-                            .on_hover_text(
-                                "In a terminal: Ctrl+= bigger, Ctrl+- smaller, Ctrl+0 reset",
-                            )
-                            .changed();
-                        ui.end_row();
+                            .step_by(1.0),
+                        )
+                        .on_hover_text("In a terminal: Ctrl+= bigger, Ctrl+- smaller, Ctrl+0 reset")
+                        .changed();
+                    ui.end_row();
 
-                        form_label(ui, "Scrollback");
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut settings.scrollback_lines)
-                                    .range(0..=Settings::MAX_SCROLLBACK)
-                                    .speed(100),
-                            )
-                            .changed();
-                        ui.end_row();
+                    form_label(ui, "Scrollback");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut settings.scrollback_lines)
+                                .range(0..=Settings::MAX_SCROLLBACK)
+                                .speed(100),
+                        )
+                        .changed();
+                    ui.end_row();
 
-                        form_label(ui, "Connection");
-                        changed |= ui
-                            .checkbox(
-                                &mut settings.auto_reconnect,
-                                "Reconnect when the connection drops",
-                            )
-                            .on_hover_text(
-                                "Retries after 2, 4, 8 … up to 30 seconds. Not after you log out \
+                    form_label(ui, "Connection");
+                    changed |= ui
+                        .checkbox(
+                            &mut settings.auto_reconnect,
+                            "Reconnect when the connection drops",
+                        )
+                        .on_hover_text(
+                            "Retries after 2, 4, 8 … up to 30 seconds. Not after you log out \
                              or a login fails.",
-                            )
-                            .changed();
-                        ui.end_row();
+                        )
+                        .changed();
+                    ui.end_row();
 
-                        form_label(ui, "Colours");
-                        changed |= scheme_picker(ui, &mut settings.color_scheme);
-                        ui.end_row();
+                    form_label(ui, "Colours");
+                    changed |= scheme_picker(ui, &mut settings.color_scheme);
+                    ui.end_row();
 
-                        form_label(ui, "Font");
-                        changed |= font_picker(ui, &mut settings.font);
-                        ui.end_row();
+                    form_label(ui, "Font");
+                    changed |= font_picker(ui, &mut settings.font);
+                    ui.end_row();
 
-                        form_label(ui, "Known hosts");
-                        if ui
-                            .add(theme::secondary_button("Manage…"))
-                            .on_hover_text("See and remove the server keys Oxterm trusts")
-                            .clicked()
-                        {
-                            open_hosts = true;
-                        }
-                        ui.end_row();
+                    form_label(ui, "Known hosts");
+                    if ui
+                        .add(theme::secondary_button("Manage…"))
+                        .on_hover_text("See and remove the server keys Oxterm trusts")
+                        .clicked()
+                    {
+                        open_hosts = true;
+                    }
+                    ui.end_row();
 
-                        if update::supported() {
-                            form_label(ui, "Updates");
-                            changed |= updater.settings_row(ui, &mut settings.check_updates);
-                            ui.end_row();
-                        }
-                    });
-                ui.add_space(6.0);
-                let mode = if store.is_portable() {
-                    " (portable)"
-                } else {
-                    ""
-                };
-                ui.label(
-                    RichText::new(format!("Settings file{mode}: {}", store.path().display()))
-                        .size(11.5)
-                        .color(theme::TEXT_FAINT),
-                );
-                ui.label(
-                    RichText::new("Passwords are never saved.")
-                        .size(11.5)
-                        .color(theme::TEXT_FAINT),
-                );
+                    if update::supported() {
+                        form_label(ui, "Updates");
+                        changed |= updater.settings_row(ui, &mut settings.check_updates);
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(6.0);
+            let mode = if store.is_portable() {
+                " (portable)"
+            } else {
+                ""
+            };
+            ui.label(
+                RichText::new(format!("Settings file{mode}: {}", store.path().display()))
+                    .size(11.5)
+                    .color(theme::TEXT_FAINT),
+            );
+            ui.label(
+                RichText::new("Passwords are never saved.")
+                    .size(11.5)
+                    .color(theme::TEXT_FAINT),
+            );
         }
     });
     SettingsOutcome {
@@ -1395,7 +1436,10 @@ fn font_picker(ui: &mut egui::Ui, current: &mut String) -> bool {
         .selected_text(shown)
         .width(180.0)
         .show_ui(ui, |ui| {
-            if ui.selectable_label(current.is_empty(), "Automatic").clicked() {
+            if ui
+                .selectable_label(current.is_empty(), "Automatic")
+                .clicked()
+            {
                 current.clear();
                 changed = true;
             }
@@ -1410,7 +1454,9 @@ fn font_picker(ui: &mut egui::Ui, current: &mut String) -> bool {
             }
         })
         .response
-        .on_hover_text("Monospace fonts installed on this PC. Automatic picks Cascadia Mono or Consolas.");
+        .on_hover_text(
+            "Monospace fonts installed on this PC. Automatic picks Cascadia Mono or Consolas.",
+        );
     changed
 }
 
@@ -1483,6 +1529,11 @@ impl From<&SavedSession> for ConnectParams {
             port: s.port,
             user: s.user.clone(),
             identity: s.identity.clone(),
+            jump: if s.protocol == Protocol::Ssh {
+                s.jump.clone()
+            } else {
+                None
+            },
             forwards: s.forwards.clone(),
             serial: if serial {
                 Some(s.serial.unwrap_or_default())
@@ -1531,6 +1582,25 @@ mod tests {
             form("h", "", "", "/keys/lab.PPK").command().unwrap(),
             "oxterm-cli -i /keys/lab.PPK h"
         );
+    }
+
+    #[test]
+    fn jump_host_in_the_form() {
+        let mut f = form("db.internal", "", "ann", "");
+        f.jump = " ops@bastion:2222 ".into();
+        assert_eq!(
+            f.command().unwrap(),
+            "ssh -J ops@bastion:2222 ann@db.internal"
+        );
+        let p = f.params().unwrap();
+        assert_eq!(p.jump.unwrap().to_string(), "ops@bastion:2222");
+
+        f.jump = "a,b".into();
+        assert_eq!(f.params().unwrap_err(), "Only one jump host is supported.");
+
+        // Not used by other protocols.
+        f.set_protocol(Protocol::Telnet);
+        assert!(f.params().unwrap().jump.is_none());
     }
 
     #[test]

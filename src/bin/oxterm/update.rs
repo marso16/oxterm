@@ -288,7 +288,10 @@ impl Updater {
                     if ui.add(theme::secondary_button("Try again")).clicked() {
                         action = Some(Action::Download(release.clone()));
                     }
-                    if ui.add(theme::ghost_button("Open the release page")).clicked() {
+                    if ui
+                        .add(theme::ghost_button("Open the release page"))
+                        .clicked()
+                    {
                         action = Some(Action::Open(release.page_url()));
                     }
                     if ui.add(theme::ghost_button("Later")).clicked() {
@@ -320,7 +323,9 @@ impl Updater {
         ui.vertical(|ui| {
             changed = ui
                 .checkbox(check_on_start, "Check for updates when Oxterm starts")
-                .on_hover_text("Asks GitHub for the latest release. Nothing is installed without asking.")
+                .on_hover_text(
+                    "Asks GitHub for the latest release. Nothing is installed without asking.",
+                )
                 .changed();
             ui.horizontal(|ui| {
                 let button = ui.add_enabled(!self.busy(), theme::secondary_button("Check now"));
@@ -387,8 +392,7 @@ pub fn supported() -> bool {
 /// Whether this copy was installed by the MSI, which puts it in
 /// `%LOCALAPPDATA%\Programs\Oxterm`. Only those can be updated in place.
 pub fn installed() -> bool {
-    let (Ok(exe), Some(local)) = (std::env::current_exe(), std::env::var_os("LOCALAPPDATA"))
-    else {
+    let (Ok(exe), Some(local)) = (std::env::current_exe(), std::env::var_os("LOCALAPPDATA")) else {
         return false;
     };
     let expected = Path::new(&local).join("Programs").join("Oxterm");
@@ -412,8 +416,16 @@ fn latest_release() -> Result<Option<Release>, String> {
     // page; curl follows it and prints where it ended up.
     let url = format!("{REPOSITORY}/releases/latest");
     let mut curl = tool("curl.exe");
-    curl.args(["-fsSL", "--max-time", "30", "-o", "NUL", "-w", "%{url_effective}"])
-        .arg(&url);
+    curl.args([
+        "-fsSL",
+        "--max-time",
+        "30",
+        "-o",
+        "NUL",
+        "-w",
+        "%{url_effective}",
+    ])
+    .arg(&url);
     let final_url = run(curl).map_err(|e| {
         // GitHub answers 404 when the repository is private (the updater
         // isn't signed in) or has no published release.
@@ -649,7 +661,10 @@ mod tests {
         assert!(r.file_url("x").ends_with("/releases/download/v0.2.0/x"));
         // No release yet: GitHub shows the (empty) releases list.
         assert_eq!(release_from_url("https://github.com/o/r/releases"), None);
-        assert_eq!(release_from_url("https://github.com/o/r/releases/tag/latest"), None);
+        assert_eq!(
+            release_from_url("https://github.com/o/r/releases/tag/latest"),
+            None
+        );
     }
 
     #[test]
@@ -673,6 +688,9 @@ mod tests {
             Path::new(r"C:\Users\Me\AppData\Local\Programs\Oxterm"),
             Path::new(r"c:\users\me\appdata\local\programs\oxterm\"),
         ));
-        assert!(!same_path(Path::new(r"C:\Tools"), Path::new(r"C:\Tools\Oxterm")));
+        assert!(!same_path(
+            Path::new(r"C:\Tools"),
+            Path::new(r"C:\Tools\Oxterm")
+        ));
     }
 }

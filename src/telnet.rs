@@ -225,11 +225,34 @@ mod tests {
         t.resize(120, 40);
         // Server: WILL ECHO, DO TTYPE, DO NAWS, DO LINEMODE(34), WILL STATUS(5).
         let (text, replies) = t.receive(&[
-            IAC, WILL, ECHO, IAC, DO, TERMINAL_TYPE, IAC, DO, WINDOW_SIZE, IAC, DO, 34, IAC, WILL,
+            IAC,
+            WILL,
+            ECHO,
+            IAC,
+            DO,
+            TERMINAL_TYPE,
+            IAC,
+            DO,
+            WINDOW_SIZE,
+            IAC,
+            DO,
+            34,
+            IAC,
+            WILL,
             5,
         ]);
         assert!(text.is_empty());
-        let mut expected = vec![IAC, DO, ECHO, IAC, WILL, TERMINAL_TYPE, IAC, WILL, WINDOW_SIZE];
+        let mut expected = vec![
+            IAC,
+            DO,
+            ECHO,
+            IAC,
+            WILL,
+            TERMINAL_TYPE,
+            IAC,
+            WILL,
+            WINDOW_SIZE,
+        ];
         expected.extend([IAC, SB, WINDOW_SIZE, 0, 120, 0, 40, IAC, SE]);
         expected.extend([IAC, WONT, 34, IAC, DONT, 5]);
         assert_eq!(replies, expected);
@@ -260,11 +283,29 @@ mod tests {
         let greeting = t.greeting();
         assert_eq!(
             greeting,
-            [IAC, DO, SUPPRESS_GO_AHEAD, IAC, WILL, TERMINAL_TYPE, IAC, WILL, WINDOW_SIZE]
+            [
+                IAC,
+                DO,
+                SUPPRESS_GO_AHEAD,
+                IAC,
+                WILL,
+                TERMINAL_TYPE,
+                IAC,
+                WILL,
+                WINDOW_SIZE
+            ]
         );
         // The server agrees: no WILL/DO back, only the window size.
         let (_, replies) = t.receive(&[
-            IAC, WILL, SUPPRESS_GO_AHEAD, IAC, DO, TERMINAL_TYPE, IAC, DO, WINDOW_SIZE,
+            IAC,
+            WILL,
+            SUPPRESS_GO_AHEAD,
+            IAC,
+            DO,
+            TERMINAL_TYPE,
+            IAC,
+            DO,
+            WINDOW_SIZE,
         ]);
         assert_eq!(replies, [IAC, SB, WINDOW_SIZE, 0, 80, 0, 24, IAC, SE]);
     }

@@ -91,8 +91,8 @@ fn parse_line(line: &str) -> Option<Entry> {
 /// lines that are still exactly as they were are removed, so an edit made
 /// meanwhile (by Oxterm or OpenSSH) isn't lost.
 pub fn remove(path: &Path, entries: &[Entry]) -> Result<usize> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("could not read {}", path.display()))?;
+    let text =
+        fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
     let mut removed = 0;
     let mut kept = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
@@ -141,7 +141,11 @@ mod tests {
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].hosts, "example.com, 192.0.2.1");
         assert_eq!(entries[0].key_type, "ssh-ed25519");
-        assert!(entries[0].fingerprint.starts_with("SHA256:"), "{:?}", entries[0]);
+        assert!(
+            entries[0].fingerprint.starts_with("SHA256:"),
+            "{:?}",
+            entries[0]
+        );
         assert_eq!(entries[1].hosts, "(hashed)");
         assert_eq!(entries[2].marker.as_deref(), Some("@revoked"));
         assert_eq!(entries[2].hosts, "[old.example]:2222");

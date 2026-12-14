@@ -12,12 +12,15 @@ use anyhow::{Result, bail};
 
 use crate::config::{Config, Protocol, SavedSession};
 use crate::forward::{Forward, Kind};
+use crate::jump::Jump;
 use crate::serial::{Flow, Parity, SerialConfig, StopBits};
 
 /// The registry path PuTTY uses (`PUTTY_REG_POS` + `\Sessions`).
 pub const SESSIONS_KEY: &str = r"Software\SimonTatham\PuTTY\Sessions";
 /// PuTTY's template for new sessions; not a real session.
 const DEFAULT_SETTINGS: &str = "Default Settings";
+/// PuTTY's `ProxyMethod` for an SSH proxy with port forwarding.
+const PROXY_SSH_TCPIP: u32 = 6;
 
 /// One PuTTY session, with just the fields Oxterm uses.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +36,9 @@ pub struct PuttySession {
     pub forwards: Vec<Forward>,
     /// For serial sessions: the line (e.g. "COM3") and its settings.
     pub serial: Option<(String, SerialConfig)>,
+    /// PuTTY's "SSH to proxy and use port forwarding" proxy, which is a
+    /// jump host.
+    pub jump: Option<Jump>,
 }
 
 impl PuttySession {
@@ -120,6 +126,27 @@ impl PuttySession {
         let forwards = get_str("PortForwardings")
             .map(|list| parse_port_forwardings(&list))
             .unwrap_or_default();
+        // Proxy type 6 is PuTTY's PROXY_SSH_TCPIP: log in to the proxy
+        // over SSH and forward the connection through it. Other proxy
+        // types (SOCKS, HTTP, ...) have no Oxterm equivalent.
+        let jump = (get_u32("ProxyMethod") == Some(PROXY_SSH_TCPIP))
+            .then(|| {
+                let host = get_str("ProxyHost")?.trim().to_string();
+                if host.is_empty() {
+                    return None;
+                }
+                Some(Jump {
+                    user: get_str("ProxyUsername")
+                        .map(|u| u.trim().to_string())
+                        .unwrap_or_default(),
+                    host,
+                    port: get_u32("ProxyPort")
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|&p| p != 0)
+                        .unwrap_or(22),
+                })
+            })
+            .flatten();
         Some(Self {
             name,
             host,
@@ -129,6 +156,7 @@ impl PuttySession {
             key_file,
             forwards,
             serial,
+            jump,
         })
     }
 
@@ -172,7 +200,11 @@ impl PuttySession {
             } else {
                 self.port
             },
-            user: if ssh { self.user.clone() } else { String::new() },
+            user: if ssh {
+                self.user.clone()
+            } else {
+                String::new()
+            },
             identity: if ssh { self.key_file.clone() } else { None },
             forwards: if ssh {
                 self.forwards.clone()
@@ -181,6 +213,7 @@ impl PuttySession {
             },
             serial,
             on_login: String::new(),
+            jump: if ssh { self.jump.clone() } else { None },
         }
     }
 }
@@ -224,14 +257,16 @@ pub fn parse_port_forwardings(list: &str) -> Vec<Forward> {
     let mut forwards: Vec<Forward> = Vec::new();
     for (key, value) in entries {
         // The IP version prefix: Oxterm picks it from the address instead.
-        let key = key
-            .strip_prefix(['4', '6'])
-            .unwrap_or(&key);
+        let key = key.strip_prefix(['4', '6']).unwrap_or(&key);
         let mut key_chars = key.chars();
         let Some(kind) = key_chars.next().and_then(Kind::from_letter) else {
             continue;
         };
-        let destination = if kind == Kind::Dynamic { "" } else { value.as_str() };
+        let destination = if kind == Kind::Dynamic {
+            ""
+        } else {
+            value.as_str()
+        };
         let Ok(forward) = Forward::from_parts(kind, key_chars.as_str(), destination) else {
             continue;
         };
@@ -447,11 +482,17 @@ mod tests {
 [HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\pi]
 "HostName"="pi@192.168.1.20"
 "PortNumber"=dword:000008ae
+"ProxyMethod"=dword:00000006
+"ProxyHost"="bastion.example.com"
+"ProxyPort"=dword:00000016
+"ProxyUsername"="ann"
 
 [HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\old%20switch]
 "HostName"="10.0.0.2"
 "Protocol"="telnet"
 "PortNumber"=dword:00000017
+"ProxyMethod"=dword:00000002
+"ProxyHost"="socks.example.com"
 
 [HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\x-console]
 "Protocol"="serial"
@@ -506,6 +547,11 @@ mod tests {
             ("pi", "192.168.1.20", 2222)
         );
         assert!(pi.is_ssh());
+        // PuTTY's SSH proxy becomes a jump host; a SOCKS proxy doesn't.
+        let saved = pi.to_saved("PuTTY", &Config::default(), &[]);
+        assert_eq!(saved.jump.unwrap().to_string(), "ann@bastion.example.com");
+        assert!(web.jump.is_none());
+        assert!(sessions[0].jump.is_none());
 
         let telnet = &sessions[0];
         assert!(telnet.problem().is_none());
@@ -577,6 +623,7 @@ mod tests {
             key_file: None,
             forwards: Vec::new(),
             serial: None,
+            jump: None,
         };
         let mut config = Config::default();
         assert_eq!(s.to_saved("PuTTY", &config, &[]).name, "Web");

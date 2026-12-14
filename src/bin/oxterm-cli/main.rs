@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use oxterm::config::{ConfigStore, Protocol};
 use oxterm::forward::{self, Forward, Kind, RemoteTable};
+use oxterm::jump::Jump;
 use oxterm::prompt::Prompter;
 use oxterm::ssh::{self, SharedPrompter};
 
@@ -40,6 +41,10 @@ pub struct Cli {
     /// Private key file for public-key authentication
     #[arg(short = 'i', long = "identity")]
     identity: Option<PathBuf>,
+
+    /// Connect through this jump host first: [user@]host[:port]
+    #[arg(short = 'J', value_name = "JUMP")]
+    jump: Option<String>,
 
     /// Forward a local port to a host reached from the server:
     /// [bind_address:]port:host:hostport (repeatable)
@@ -70,6 +75,7 @@ struct Target {
     host: String,
     port: u16,
     identity: Option<PathBuf>,
+    jump: Option<Jump>,
     forwards: Vec<Forward>,
     command: Vec<String>,
 }
@@ -96,6 +102,13 @@ impl Cli {
 
     fn target(self) -> Result<Target> {
         let extra_forwards = self.forwards()?;
+        let jump = match &self.jump {
+            Some(text) => Some(
+                text.parse::<Jump>()
+                    .map_err(|e| anyhow::anyhow!("-J: {e}"))?,
+            ),
+            None => None,
+        };
         if let Some(name) = &self.session {
             let store = ConfigStore::load_default();
             if let Some(e) = store.load_error() {
@@ -113,8 +126,7 @@ impl Cli {
             }
             // With --session there is no destination, so a first positional
             // word belongs to the command.
-            let command: Vec<String> =
-                self.destination.into_iter().chain(self.command).collect();
+            let command: Vec<String> = self.destination.into_iter().chain(self.command).collect();
             if self.no_shell && !command.is_empty() {
                 bail!("-N can't be combined with a command");
             }
@@ -127,6 +139,7 @@ impl Cli {
                 host: saved.host.clone(),
                 port: saved.port,
                 identity: self.identity.or_else(|| saved.identity.clone()),
+                jump: jump.or_else(|| saved.jump.clone()),
                 forwards,
                 command,
             });
@@ -150,6 +163,7 @@ impl Cli {
             host,
             port: self.port,
             identity: self.identity,
+            jump,
             forwards: extra_forwards,
             command: self.command,
         })
@@ -221,12 +235,20 @@ async fn run() -> Result<u32> {
     let no_shell = cli.no_shell;
     let t = cli.target()?;
     if no_shell && t.forwards.is_empty() {
-        bail!("-N only makes sense with port forwards (-L, -R, -D or a saved session that has some)");
+        bail!(
+            "-N only makes sense with port forwards (-L, -R, -D or a saved session that has some)"
+        );
     }
     let prompter: SharedPrompter = Arc::new(ConsolePrompter);
 
     let remote = RemoteTable::default();
-    let mut session = ssh::connect(&t.host, t.port, prompter.clone(), remote.clone()).await?;
+    let mut session = match &t.jump {
+        None => ssh::connect(&t.host, t.port, prompter.clone(), remote.clone()).await?,
+        Some(jump) => {
+            let via = ssh::login_jump(jump, &t.user, t.identity.as_deref(), &prompter).await?;
+            ssh::connect_via(via, &t.host, t.port, prompter.clone(), remote.clone()).await?
+        }
+    };
     let user = if t.user.is_empty() {
         ssh::ask_login_name(&prompter, &t.host).await?
     } else {

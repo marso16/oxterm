@@ -30,7 +30,9 @@ enum Command {
 }
 
 enum Event {
-    Ready { home: String },
+    Ready {
+        home: String,
+    },
     Failed(String),
     Listed {
         path: String,
@@ -67,10 +69,7 @@ pub fn start(session: Arc<Handle<ssh::Client>>, ctx: egui::Context) -> Remote {
             Ok(sftp) => sftp,
             Err(e) => return send(Event::Failed(format!("{e:#}"))),
         };
-        let home = sftp
-            .realpath(".")
-            .await
-            .unwrap_or_else(|_| "/".to_string());
+        let home = sftp.realpath(".").await.unwrap_or_else(|_| "/".to_string());
         send(Event::Ready { home });
         let text = |r: anyhow::Result<()>| r.map_err(|e| format!("{e:#}"));
         // Ends when the panel drops its `Remote`.
@@ -176,7 +175,10 @@ enum State {
 /// A question the panel is asking.
 enum Dialog {
     NewFolder(String),
-    Rename { from: String, to: String },
+    Rename {
+        from: String,
+        to: String,
+    },
     Delete(Entry),
     /// Files to upload, some of which already exist on the server.
     Replace(Vec<PathBuf>),
@@ -241,10 +243,6 @@ impl FilesPanel {
         self.busy = 0;
         self.loading = false;
         self.state = State::Failed("Not connected.".into());
-    }
-
-    pub fn has_session(&self) -> bool {
-        self.remote.is_some()
     }
 
     fn send(&mut self, command: Command) {
@@ -414,7 +412,9 @@ impl FilesPanel {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(14.0).color(theme::AMBER));
-                    ui.label(RichText::new("Opening a file transfer session…").color(theme::TEXT_DIM));
+                    ui.label(
+                        RichText::new("Opening a file transfer session…").color(theme::TEXT_DIM),
+                    );
                 });
                 return close;
             }
@@ -430,7 +430,10 @@ impl FilesPanel {
         ui.horizontal(|ui| {
             let up = sftp::parent(&self.path);
             if ui
-                .add_enabled(up.is_some(), theme::secondary_button("Up").min_size(egui::vec2(44.0, 28.0)))
+                .add_enabled(
+                    up.is_some(),
+                    theme::secondary_button("Up").min_size(egui::vec2(44.0, 28.0)),
+                )
                 .on_hover_text("The folder above")
                 .clicked()
                 && let Some(up) = up
@@ -482,7 +485,10 @@ impl FilesPanel {
                 });
             }
             if ui
-                .add_enabled(selected.is_some(), theme::ghost_button(RichText::new("Delete").color(theme::RED)))
+                .add_enabled(
+                    selected.is_some(),
+                    theme::ghost_button(RichText::new("Delete").color(theme::RED)),
+                )
                 .clicked()
                 && let Some(entry) = &selected
             {
@@ -580,13 +586,15 @@ impl FilesPanel {
         let escape = ctx.input(|i| i.key_pressed(Key::Escape));
         // Some(true): go ahead; Some(false): cancel.
         let answer = match dialog {
-            Dialog::NewFolder(name) => theme::modal(ctx, "files-new-folder", "New folder", theme::ACCENT, |ui| {
-                ui.label("Name of the new folder:");
-                ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY))
-                    .request_focus();
-                ui.add_space(12.0);
-                buttons(ui, "Create", enter, escape)
-            }),
+            Dialog::NewFolder(name) => {
+                theme::modal(ctx, "files-new-folder", "New folder", theme::ACCENT, |ui| {
+                    ui.label("Name of the new folder:");
+                    ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY))
+                        .request_focus();
+                    ui.add_space(12.0);
+                    buttons(ui, "Create", enter, escape)
+                })
+            }
             Dialog::Rename { from, to } => {
                 let title = format!("Rename {from}");
                 theme::modal(ctx, "files-rename", &title, theme::ACCENT, |ui| {
@@ -598,11 +606,22 @@ impl FilesPanel {
                 })
             }
             Dialog::Delete(entry) => {
-                let what = if entry.attrs.is_dir() { "folder" } else { "file" };
+                let what = if entry.attrs.is_dir() {
+                    "folder"
+                } else {
+                    "file"
+                };
                 theme::modal(ctx, "files-delete", "Delete", theme::AMBER, |ui| {
-                    ui.label(format!("Delete the {what} '{}' on the server? This can't be undone.", entry.name));
+                    ui.label(format!(
+                        "Delete the {what} '{}' on the server? This can't be undone.",
+                        entry.name
+                    ));
                     if entry.attrs.is_dir() {
-                        ui.label(RichText::new("Only empty folders can be deleted.").size(12.0).color(theme::TEXT_DIM));
+                        ui.label(
+                            RichText::new("Only empty folders can be deleted.")
+                                .size(12.0)
+                                .color(theme::TEXT_DIM),
+                        );
                     }
                     ui.add_space(12.0);
                     buttons(ui, "Delete", enter, escape)
@@ -612,9 +631,11 @@ impl FilesPanel {
                 let count = files.len();
                 theme::modal(ctx, "files-replace", "Replace files?", theme::AMBER, |ui| {
                     ui.label(if count == 1 {
-                        "A file with this name already exists in this folder. Replace it?".to_string()
+                        "A file with this name already exists in this folder. Replace it?"
+                            .to_string()
                     } else {
-                        "Some of these files already exist in this folder. Replace them?".to_string()
+                        "Some of these files already exist in this folder. Replace them?"
+                            .to_string()
                     });
                     ui.add_space(12.0);
                     buttons(ui, "Replace", enter, escape)

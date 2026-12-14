@@ -130,7 +130,13 @@ impl Forward {
         };
         let port = parse_port(port, "source")?;
         // An empty address (":8080") means every interface, as in OpenSSH.
-        let bind = bind.map(|b| if b.is_empty() { "*".to_string() } else { b.clone() });
+        let bind = bind.map(|b| {
+            if b.is_empty() {
+                "*".to_string()
+            } else {
+                b.clone()
+            }
+        });
 
         let (host, host_port) = match (kind, destination) {
             (Kind::Dynamic, []) => (String::new(), 0),
@@ -723,7 +729,10 @@ mod tests {
         let f = parse("L 127.0.0.2:8080:example.com:443");
         assert_eq!(f.kind, Kind::Local);
         assert_eq!(f.bind.as_deref(), Some("127.0.0.2"));
-        assert_eq!((f.port, f.host.as_str(), f.host_port), (8080, "example.com", 443));
+        assert_eq!(
+            (f.port, f.host.as_str(), f.host_port),
+            (8080, "example.com", 443)
+        );
         assert_eq!(f.local_address(), "127.0.0.2");
 
         let f = parse("L 8080:[2001:db8::5]:80");

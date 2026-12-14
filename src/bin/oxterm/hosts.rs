@@ -183,10 +183,12 @@ impl HostsDialog {
             Some(true) => {
                 self.confirm = None;
                 if let Some(path) = &self.path {
-                    self.message = Some(match known_hosts::remove(path, &[entry.clone()]) {
-                        Ok(_) => (false, format!("Removed the key of {}.", entry.hosts)),
-                        Err(e) => (true, format!("{e:#}")),
-                    });
+                    self.message = Some(
+                        match known_hosts::remove(path, std::slice::from_ref(&entry)) {
+                            Ok(_) => (false, format!("Removed the key of {}.", entry.hosts)),
+                            Err(e) => (true, format!("{e:#}")),
+                        },
+                    );
                 }
                 self.reload();
             }

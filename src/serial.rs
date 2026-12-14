@@ -242,7 +242,7 @@ mod platform {
                 Some(5) => anyhow::anyhow!("{line} is in use by another program"),
                 _ => anyhow::Error::new(e).context(format!("could not open {line}")),
             })?;
-        let handle = file.as_raw_handle() as *mut c_void;
+        let handle = file.as_raw_handle();
 
         let mut dcb = Dcb {
             dcb_length: std::mem::size_of::<Dcb>() as u32,

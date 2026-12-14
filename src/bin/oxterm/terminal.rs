@@ -312,7 +312,7 @@ impl TerminalView {
             return;
         };
         let (mut changed, mut step, mut close) = (false, None, false);
-        let area = egui::Area::new(ui.id().with("terminal-search"))
+        let area = egui::Area::new(ui.scope_id().with("terminal-search"))
             .order(egui::Order::Foreground)
             .pivot(Align2::RIGHT_TOP)
             .fixed_pos(rect.right_top() + Vec2::new(-14.0, 8.0))

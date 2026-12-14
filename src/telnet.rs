@@ -196,7 +196,7 @@ impl Telnet {
         for &b in input {
             match b {
                 IAC => out.extend([IAC, IAC]),
-                b'\r' => out.extend([b'\r', b'\n']),
+                b'\r' => out.extend(*b"\r\n"),
                 // CR LF typed or pasted: the CR already brought the LF.
                 b'\n' if self.last_was_cr => {}
                 b => out.push(b),
